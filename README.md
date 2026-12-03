@@ -82,7 +82,7 @@ pnpm start
 ## Shareable application reports
 
 Application reports hydrate their selected scope from the URL and load automatically when
-`type` is present. Copy the URL after generating the report to share the same selections.
+`type` or an application selection is present. Copy the URL after generating the report to share the same selections.
 Recipients need access to the configured ReportMate instance. Reports read the latest stored
 inventory or usage data; freshness depends on device reporting and the selected usage period.
 
@@ -92,6 +92,7 @@ Examples use relative URLs so each deployment supplies its own host:
 /applications?type=versions&apps=Example+App&platform=win
 /applications?type=usage&apps=Example+App&period=30
 /applications?type=versions&apps=Example+App&mode=missing
+/applications?apps=Example+App&olderThan=12.4
 ```
 
 Implemented `/applications` parameters:
@@ -105,6 +106,7 @@ Implemented `/applications` parameters:
 | `mode` | `missing` for devices without the application; omit for the default installed view. |
 | `usages`, `catalogs`, `locations`, `rooms`, `fleets`, `areas` | Comma-separated inventory scope selections. |
 | `versions` | Comma-separated version selections; app-qualified selections use `App:version`. |
+| `newerThan`, `olderThan` | Exclusive bounds on dotted numeric versions in the installed inventory table and CSV. Combine them for a range. |
 | `q` | Search state. Report generation can clear it; use `apps` to scope a durable application report. |
 
 Legacy `application`, `usage`, `catalog`, `room` and `search` parameters are accepted during
