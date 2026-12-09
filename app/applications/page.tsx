@@ -1750,6 +1750,49 @@ function ApplicationsPageContent() {
     return { grandTotal, byLocation, byCatalog, byUsage, byArea, byFleet, bins, deviceCount: devices.length }
   }, [utilizationData, widgetMetric, enabledApps])
 
+  // Per-application ranking for the Applications widget. Built from every app
+  // in the report, not just the enabled ones, so a bar stays on screen (dimmed)
+  // after it is filtered out and can be clicked back in.
+  const [appWidgetShowAll, setAppWidgetShowAll] = useState(false)
+  const appUsageRanking = useMemo(() => {
+    const apps = utilizationData?.applications ?? []
+    const valueOf = (a: UtilizationApp) => widgetMetric === 'hours'
+      ? (a.activeHours ?? a.totalHours ?? 0)
+      : (a.launchCount ?? 0)
+    return apps
+      .map(a => [a.name, valueOf(a)] as [string, number])
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1])
+  }, [utilizationData?.applications, widgetMetric])
+
+  // Clicking a bar in the Applications widget narrows the table to that app;
+  // further clicks add or remove apps, and clearing the last one (or selecting
+  // every one) returns to the full report.
+  const appWidgetHasSelection = !!enabledApps && enabledApps.size < appsInReport.length
+  const toggleAppWidgetBar = (name: string) => {
+    setEnabledApps(prev => {
+      const all = new Set(appsInReport)
+      if (!prev || prev.size >= appsInReport.length) return new Set([name])
+      const next = new Set(prev)
+      if (next.has(name)) next.delete(name)
+      else next.add(name)
+      return next.size === 0 || next.size >= appsInReport.length ? all : next
+    })
+  }
+
+  // A widget whose filters leave it a single row says nothing a reader cannot
+  // already see from the filter itself, so it is hidden.
+  const widgetVisibility = {
+    usage: utilizationAggregates.byUsage.length > 1,
+    catalog: utilizationAggregates.byCatalog.length > 1,
+    distribution: utilizationAggregates.bins.filter(b => b.count > 0).length > 1,
+    fleet: utilizationAggregates.byFleet.length > 1,
+    area: utilizationAggregates.byArea.length > 1,
+    location: utilizationAggregates.byLocation.length > 1,
+    applications: appUsageRanking.length > 1,
+  }
+  const anyWidgetVisible = Object.values(widgetVisibility).some(Boolean)
+
   const widgetMetricLabel = widgetMetric === 'hours' ? 'Hours' : 'Launches'
   const fmtWidgetVal = (v: number) => widgetMetric === 'hours' ? `${v.toFixed(0)}h` : v.toLocaleString()
 
@@ -2446,7 +2489,7 @@ function ApplicationsPageContent() {
               {/* Widgets accordion — aggregate stats across the selected apps,
                   rolled up by inventory dimension. Mirrors the per-app view at
                   /applications/usage/[appName]. */}
-              {(utilizationData.devicesAggregate?.length ?? 0) > 0 && (
+              {(utilizationData.devicesAggregate?.length ?? 0) > 0 && anyWidgetVisible && (
                 <div className={widgetsExpanded ? '' : 'border-b border-gray-200 dark:border-gray-700'}>
                   <button
                     onClick={() => setWidgetsExpanded(!effectiveWidgetsExpanded)}
@@ -2492,12 +2535,12 @@ function ApplicationsPageContent() {
                 </div>
               )}
 
-              <CollapsibleSection expanded={effectiveWidgetsExpanded && (utilizationData.devicesAggregate?.length ?? 0) > 0}>
+              <CollapsibleSection expanded={effectiveWidgetsExpanded && (utilizationData.devicesAggregate?.length ?? 0) > 0 && anyWidgetVisible}>
                 <div className="px-6 py-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
                   {/* Row 1: By Usage | By Catalog | Distribution */}
 
                   {/* By Usage Type */}
-                  {utilizationAggregates.byUsage.length > 0 && (
+                  {widgetVisibility.usage && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Usage Type</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
@@ -2530,7 +2573,7 @@ function ApplicationsPageContent() {
                   )}
 
                   {/* By Catalog */}
-                  {utilizationAggregates.byCatalog.length > 0 && (
+                  {widgetVisibility.catalog && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Catalog</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
@@ -2563,7 +2606,7 @@ function ApplicationsPageContent() {
                   )}
 
                   {/* Device Distribution */}
-                  {utilizationAggregates.bins.some(b => b.count > 0) && (
+                  {widgetVisibility.distribution && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         Device {widgetMetricLabel} Distribution
@@ -2592,7 +2635,7 @@ function ApplicationsPageContent() {
                   {/* Row 2: By Fleet | By Area | By Location */}
 
                   {/* By Fleet */}
-                  {utilizationAggregates.byFleet.length > 0 && (
+                  {widgetVisibility.fleet && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Fleet</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
@@ -2625,7 +2668,7 @@ function ApplicationsPageContent() {
                   )}
 
                   {/* By Area (top 10) */}
-                  {utilizationAggregates.byArea.length > 0 && (
+                  {widgetVisibility.area && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         {widgetMetricLabel} by Area <span className="text-xs font-normal text-gray-500">(top 10)</span>
@@ -2652,7 +2695,7 @@ function ApplicationsPageContent() {
                   )}
 
                   {/* By Location (top 10) */}
-                  {utilizationAggregates.byLocation.length > 0 && (
+                  {widgetVisibility.location && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         {widgetMetricLabel} by Location <span className="text-xs font-normal text-gray-500">(top 10)</span>
@@ -2675,6 +2718,69 @@ function ApplicationsPageContent() {
                           </div>
                         )
                       })()}
+                    </div>
+                  )}
+
+                  {/* By Application — the rows of the table below as bars.
+                      Clicking a bar filters the table to that application. */}
+                  {widgetVisibility.applications && (
+                    <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3 flex items-baseline gap-1">
+                        <span>
+                          {widgetMetric === 'hours' ? 'Active Hours' : 'Launches'} by Application
+                          {!appWidgetShowAll && appUsageRanking.length > 10 && (
+                            <span className="ml-1 text-xs font-normal text-gray-500">(top 10)</span>
+                          )}
+                        </span>
+                        {appWidgetHasSelection && (
+                          <button
+                            type="button"
+                            onClick={() => setEnabledApps(new Set(appsInReport))}
+                            className="ml-auto text-xs font-normal text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            Clear filter
+                          </button>
+                        )}
+                      </h3>
+                      {(() => {
+                        const rows = appWidgetShowAll ? appUsageRanking : appUsageRanking.slice(0, 10)
+                        const max = appUsageRanking[0][1] || 1
+                        return (
+                          <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
+                            {rows.map(([name, val]) => {
+                              const selected = !enabledApps || enabledApps.has(name)
+                              const dim = appWidgetHasSelection && !selected
+                              return (
+                                <button
+                                  key={name}
+                                  type="button"
+                                  onClick={() => toggleAppWidgetBar(name)}
+                                  aria-pressed={appWidgetHasSelection && selected}
+                                  title={`${name}: ${fmtWidgetVal(val)} — click to filter the table`}
+                                  className={`col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50 ${dim ? 'opacity-40' : ''}`}
+                                >
+                                  <span className={`truncate max-w-[12rem] ${appWidgetHasSelection && selected ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                  <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                    <span className="block h-full bg-indigo-500" style={{ width: `${(val / max) * 100}%` }} />
+                                  </span>
+                                  <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                                    {widgetMetric === 'hours' ? `${val.toFixed(0)}h` : val.toLocaleString()}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )
+                      })()}
+                      {appUsageRanking.length > 10 && (
+                        <button
+                          type="button"
+                          onClick={() => setAppWidgetShowAll(v => !v)}
+                          className="mt-3 text-xs text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          {appWidgetShowAll ? 'Show top 10' : `Show all ${appUsageRanking.length.toLocaleString()}`}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
