@@ -1780,6 +1780,42 @@ function ApplicationsPageContent() {
     })
   }
 
+  // Clicking a usage type, catalog, fleet, area or location in a widget adds
+  // it to (or removes it from) the report's own filters, the same ones the
+  // Selections panel sets, and regenerates the report so every figure on the
+  // page is recomputed for the narrower scope. The reload runs from an effect
+  // so it reads the updated selections rather than the ones captured when
+  // the click handler was created.
+  type WidgetFilterDim = 'usage' | 'catalog' | 'fleet' | 'area' | 'location'
+  const [widgetFilterNonce, setWidgetFilterNonce] = useState(0)
+  useEffect(() => {
+    if (widgetFilterNonce === 0 || reportType !== 'usage') return
+    handleLoadUtilization()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [widgetFilterNonce])
+  const widgetFilterList = (dim: WidgetFilterDim): string[] => {
+    switch (dim) {
+      case 'usage': return selectedUsages
+      case 'catalog': return selectedCatalogs
+      case 'fleet': return selectedFleets
+      case 'area': return selectedAreas
+      case 'location': return selectedRooms
+    }
+  }
+  const isWidgetFilterActive = (dim: WidgetFilterDim, value: string) =>
+    widgetFilterList(dim).some(v => v.toLowerCase() === value.toLowerCase())
+  const filterFromWidget = (dim: WidgetFilterDim, value: string) => {
+    if (loading) return
+    switch (dim) {
+      case 'usage': toggleUsage(value.toLowerCase()); break
+      case 'catalog': toggleCatalog(value.toLowerCase()); break
+      case 'fleet': toggleFleet(value); break
+      case 'area': toggleArea(value); break
+      case 'location': toggleRoom(value); break
+    }
+    setWidgetFilterNonce(n => n + 1)
+  }
+
   // A widget whose filters leave it a single row says nothing a reader cannot
   // already see from the filter itself, so it is hidden.
   const widgetVisibility = {
@@ -2545,19 +2581,29 @@ function ApplicationsPageContent() {
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Usage Type</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byUsage.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('usage', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byUsage.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('usage', name)}
+                            aria-pressed={isWidgetFilterActive('usage', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('usage', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -2566,7 +2612,7 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
@@ -2578,19 +2624,29 @@ function ApplicationsPageContent() {
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Catalog</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byCatalog.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('catalog', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byCatalog.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('catalog', name)}
+                            aria-pressed={isWidgetFilterActive('catalog', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('catalog', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -2599,7 +2655,7 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
@@ -2640,19 +2696,29 @@ function ApplicationsPageContent() {
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Fleet</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byFleet.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('fleet', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byFleet.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('fleet', name)}
+                            aria-pressed={isWidgetFilterActive('fleet', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('fleet', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -2661,7 +2727,7 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
@@ -2678,15 +2744,22 @@ function ApplicationsPageContent() {
                         return (
                           <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
                             {utilizationAggregates.byArea.map(([name, val]) => (
-                              <React.Fragment key={name}>
-                                <div className="whitespace-nowrap text-gray-700 dark:text-gray-300" title={name}>{name}</div>
-                                <div className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
-                                  <div className="h-full bg-emerald-500" style={{ width: `${(val / max) * 100}%` }} />
-                                </div>
-                                <div className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                              <button
+                                type="button"
+                                key={name}
+                                onClick={() => filterFromWidget('area', name)}
+                                aria-pressed={isWidgetFilterActive('area', name)}
+                                title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
+                                className="col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50"
+                              >
+                                <span className={`whitespace-nowrap ${isWidgetFilterActive('area', name) ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                  <span className="block h-full bg-emerald-500" style={{ width: `${(val / max) * 100}%` }} />
+                                </span>
+                                <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
                                   {fmtWidgetVal(val)}
-                                </div>
-                              </React.Fragment>
+                                </span>
+                              </button>
                             ))}
                           </div>
                         )
@@ -2705,15 +2778,22 @@ function ApplicationsPageContent() {
                         return (
                           <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
                             {utilizationAggregates.byLocation.map(([name, val]) => (
-                              <React.Fragment key={name}>
-                                <div className="whitespace-nowrap text-gray-700 dark:text-gray-300" title={name}>{name}</div>
-                                <div className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
-                                  <div className="h-full bg-blue-500" style={{ width: `${(val / max) * 100}%` }} />
-                                </div>
-                                <div className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                              <button
+                                type="button"
+                                key={name}
+                                onClick={() => filterFromWidget('location', name)}
+                                aria-pressed={isWidgetFilterActive('location', name)}
+                                title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
+                                className="col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50"
+                              >
+                                <span className={`whitespace-nowrap ${isWidgetFilterActive('location', name) ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                  <span className="block h-full bg-blue-500" style={{ width: `${(val / max) * 100}%` }} />
+                                </span>
+                                <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
                                   {fmtWidgetVal(val)}
-                                </div>
-                              </React.Fragment>
+                                </span>
+                              </button>
                             ))}
                           </div>
                         )
