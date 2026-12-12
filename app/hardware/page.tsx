@@ -19,7 +19,7 @@ import { CollapsibleSection } from "@/src/components/ui/CollapsibleSection"
 import { useScrollCollapse } from "@/src/hooks/useScrollCollapse"
 import { useDeviceData } from "@/src/hooks/useDeviceData"
 import DeviceFilters, { FilterOptions } from "@/src/components/shared/DeviceFilters"
-import { calculateDeviceStatus, isStored, type InventoryState } from "@/src/lib/data-processing"
+import { calculateDeviceStatus, type InventoryState } from "@/src/lib/data-processing"
 import { 
   ArchitectureDonutChart, 
   MemoryBreakdownChart, 
@@ -339,18 +339,9 @@ function HardwarePageContent() {
           // Process hardware data to include inventory and status
           const processedData = hardwareData.map((h: any) => {
             const inventory = h.inventory || {}
-            // Calculate device status from lastSeen. A stored device is
-            // expected to be silent, so it is Storage before any arithmetic.
-            const now = new Date()
-            const lastSeen = h.lastSeen ? new Date(h.lastSeen) : null
-            let status = 'missing'
-            if (isStored(h.inventoryState)) {
-              status = 'storage'
-            } else if (lastSeen) {
-              const hoursSince = (now.getTime() - lastSeen.getTime()) / (1000 * 60 * 60)
-              if (hoursSince < 2) status = 'active'
-              else if (hoursSince < 48) status = 'stale'
-            }
+            // Same thresholds as every other page: active under 24h, stale
+            // under 7 days, missing after that, and Storage for a stored device.
+            const status = calculateDeviceStatus(h.lastSeen || h.collectedAt, {}, false, h.inventoryState)
             
             return {
               ...h,
