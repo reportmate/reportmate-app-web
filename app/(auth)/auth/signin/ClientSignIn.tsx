@@ -4,13 +4,17 @@ import { signIn, getSession } from 'next-auth/react'
 import { useEffect, useState, Suspense, useRef } from 'react'
 import Image from 'next/image'
 import { useRouter, useSearchParams } from 'next/navigation'
+import { sameSitePath } from '@/src/lib/security/safeUrl'
 
 function SignInContent() {
   const [status, setStatus] = useState<'checking' | 'redirecting' | 'error'>('checking')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const router = useRouter()
   const searchParams = useSearchParams()
-  const callbackUrl = searchParams.get('callbackUrl') || '/dashboard'
+  // Anyone can write this parameter into a link, so it never leaves this site.
+  const callbackUrl = typeof window === 'undefined'
+    ? '/dashboard'
+    : sameSitePath(searchParams.get('callbackUrl'), window.location.origin, '/dashboard')
   const error = searchParams.get('error')
   const hasTriggeredSignIn = useRef(false)
 

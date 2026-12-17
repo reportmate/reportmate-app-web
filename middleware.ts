@@ -97,7 +97,7 @@ async function resolveDeviceInMiddleware(identifier: string, _request: NextReque
     }
     
     // Fetch devices directly from the Azure Function API (not the Next.js API)
-    const response = await fetch(`${apiBaseUrl}/api/v1/devices?limit=1000`, {
+    const response = await fetch(`${apiBaseUrl}/api/v1/devices`, {
       headers
     })
     
@@ -172,40 +172,34 @@ export default async function middleware(request: NextRequest) {
     return originalUrl
   }
   
-  // Handle device identifier resolution FIRST (before any bypasses)
-  const devicePageMatch = pathname.match(/^\/device\/([^\/]+)/)
-  if (devicePageMatch) {
-    const deviceIdentifier = decodeURIComponent(devicePageMatch[1])
-    const identifierType = identifyDeviceIdentifierType(deviceIdentifier)
-    
-    if (!process.env.API_BASE_URL) {
-      // Continue without resolution
-    } else if (identifierType === 'assetTag' || identifierType === 'deviceName' || identifierType === 'hostname') {
-      const resolvedSerial = await resolveDeviceInMiddleware(deviceIdentifier, request)
-      if (resolvedSerial && resolvedSerial !== deviceIdentifier) {
-        const newUrl = new URL(getCorrectUrl(request.url))
-        newUrl.pathname = `/device/${encodeURIComponent(resolvedSerial)}`
-        // Preserve any hash fragments
-        if (request.nextUrl.hash) {
-          newUrl.hash = request.nextUrl.hash
-        }
-        return NextResponse.redirect(newUrl)
-      } else {
-      }
-    } else {
+  // A device page opened by asset tag or name redirects to its serial. Only
+  // for requests already let in: the answer says which devices exist.
+  const proceed = async (): Promise<NextResponse> => {
+    const match = pathname.match(/^\/device\/([^\/]+)/)
+    if (!match) return NextResponse.next()
+    let identifier: string
+    try {
+      identifier = decodeURIComponent(match[1])
+    } catch {
+      return NextResponse.next()
     }
+    const serial = await resolveDeviceInMiddleware(identifier, request)
+    if (!serial || serial === identifier) return NextResponse.next()
+    const url = new URL(getCorrectUrl(request.url))
+    url.pathname = `/device/${encodeURIComponent(serial)}`
+    return NextResponse.redirect(url)
   }
-  
+
   // STRICT LOCALHOST BYPASS - ONLY FOR ACTUAL LOCAL DEVELOPMENT
   const isActualLocalhost = (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '0.0.0.0') && process.env.NODE_ENV === 'development'
   
   if (isActualLocalhost) {
-    return NextResponse.next()
+    return proceed()
   }
   
   // DEMO MODE BYPASS - Skip auth for demo environment
   if (isDemoMode()) {
-    return NextResponse.next()
+    return proceed()
   }
   
   // Don't redirect public routes
@@ -235,7 +229,7 @@ export default async function middleware(request: NextRequest) {
           return NextResponse.redirect(new URL('/events', process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_SITE_URL || request.nextUrl.origin))
         }
       }
-      return NextResponse.next()
+      return await proceed()
     }
 
     // No live session, but a kiosk cookie: NextAuth re-issues session JWTs
@@ -253,7 +247,7 @@ export default async function middleware(request: NextRequest) {
         }
         return NextResponse.redirect(new URL('/events', process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_SITE_URL || request.nextUrl.origin))
       }
-      const response = NextResponse.next()
+      const response = await proceed()
       await issueKioskSession(response, { label: kioskLabel, token: kioskToken, secret: process.env.NEXTAUTH_SECRET, secure })
       return response
     }

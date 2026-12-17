@@ -51,6 +51,23 @@ export function safeInternalPath(raw: unknown, fallback: string): string {
   }
 }
 
+/**
+ * The in-app path of a return address, which may be a path or a full URL on
+ * this site (the middleware sends a full one). Anything on another origin or
+ * with another scheme gives the fallback.
+ */
+export function sameSitePath(raw: unknown, origin: string, fallback: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback
+  try {
+    const url = new URL(raw.trim(), origin)
+    if (url.origin !== new URL(origin).origin) return fallback
+    // The path of a same-site URL can itself read as another host ("//host").
+    return safeInternalPath(url.pathname + url.search + url.hash, fallback)
+  } catch {
+    return fallback
+  }
+}
+
 /** A host for ssh:// or vnc:// links: an IP address or host name, nothing else. */
 export function safeHost(raw: unknown): string {
   if (typeof raw !== 'string') return ''
