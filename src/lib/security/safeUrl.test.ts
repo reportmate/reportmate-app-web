@@ -1,4 +1,4 @@
-import { cveHref, safeHost, safeHttpUrl, safeInternalPath } from './safeUrl'
+import { cveHref, safeHost, safeHttpUrl, safeInternalPath, sameSitePath } from './safeUrl'
 import { securityInfoUrl, unpatchedCves } from './macSecurityKeys'
 import { linkHref } from '../dashboard/insights'
 
@@ -56,6 +56,23 @@ describe('safeInternalPath (from=)', () => {
   })
   it('rejects any value with a URL scheme', () => {
     for (const v of NON_WEB) expect(safeInternalPath(v, '/x')).toBe('/x')
+  })
+})
+
+describe('sameSitePath (callbackUrl=)', () => {
+  const site = 'https://reports.example'
+  it('keeps a path or full URL on this site', () => {
+    expect(sameSitePath('/device/ABC?tab=x#y', site, '/d')).toBe('/device/ABC?tab=x#y')
+    expect(sameSitePath('https://reports.example/events?type=error', site, '/d')).toBe('/events?type=error')
+  })
+  it('refuses other sites, including a path that reads as a host', () => {
+    for (const v of [
+      'https://other.example/', 'http://reports.example/', '//other.example/', '/\\other.example/',
+      'https://reports.example//other.example/', 'https://reports.example@other.example/', '/..//other.example/', '', null,
+    ]) expect(sameSitePath(v, site, '/d')).toBe('/d')
+  })
+  it('refuses any other scheme', () => {
+    for (const v of [...NON_WEB, 'java\nscript:x', 'blob:https://reports.example/x']) expect(sameSitePath(v, site, '/d')).toBe('/d')
   })
 })
 
