@@ -37,7 +37,7 @@ const label = "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
 const hint = "mt-1 text-xs text-gray-500 dark:text-gray-400"
 
 export function KioskSettingsEditor({ readOnly = false }: { readOnly?: boolean }) {
-  const { settings, refresh } = useSettings()
+  const { settings, showInstalls, refresh } = useSettings()
   const [kiosk, setKiosk] = useState<KioskSettings>({ ...DEFAULT_KIOSK_SETTINGS, ...(settings.kiosk ?? {}) })
   const [status, setStatus] = useState<Status>({ type: "idle" })
 
@@ -82,7 +82,7 @@ export function KioskSettingsEditor({ readOnly = false }: { readOnly?: boolean }
           <label className={label} htmlFor="kiosk-home">Home page</label>
           <select id="kiosk-home" className={input} value={kiosk.homePath} disabled={readOnly}
             onChange={e => update({ homePath: e.target.value })}>
-            {HOME_PAGES.map(p => <option key={p.path} value={p.path}>{p.label}</option>)}
+            {HOME_PAGES.filter(p => showInstalls || p.path !== "/installs" || kiosk.homePath === p.path).map(p => <option key={p.path} value={p.path}>{p.label}</option>)}
           </select>
           <p className={hint}>The page a display opens on and returns to.</p>
         </div>

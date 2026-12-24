@@ -22,6 +22,7 @@ import { cachedAt, peekCached, rememberCached, trackedFetch } from '@/src/lib/da
 import { RefreshErrorBanner } from '@/src/components/ui/RefreshErrorBanner'
 import { SkeletonTimeout } from "@/src/components/ui/SkeletonTimeout"
 import { csvCell } from '@/src/lib/csv'
+import { useShowInstalls } from '@/src/providers/SettingsProvider'
 
 // The filters payload (~17 MB) is kept parsed in memory for the tab, so a
 // return visit seeds from it instantly. Never stringified, never retried.
@@ -4456,6 +4457,17 @@ function statusPillClass(tone: keyof typeof STATUS_PILL_TONES, active: boolean):
 }
 
 export default function InstallsPage() {
+  const showInstalls = useShowInstalls()
+  if (!showInstalls) {
+    return (
+      <div className="page-container px-4 sm:px-6 lg:px-8 py-16 text-center text-gray-600 dark:text-gray-400">
+        <h1 className="text-xl font-semibold text-gray-900 dark:text-white">Installs is hidden</h1>
+        <p className="mt-2 text-sm">
+          An administrator can show it under <Link href="/settings" className="underline">Settings</Link>.
+        </p>
+      </div>
+    )
+  }
   return (
     <Suspense fallback={<PageFrameSkeleton />}>
       <InstallsPageContent />

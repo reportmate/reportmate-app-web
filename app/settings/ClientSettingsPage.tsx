@@ -10,6 +10,7 @@ import Link from 'next/link'
 import { InventoryMappingEditor } from '../../src/components/settings/InventoryMappingEditor'
 import { SecurityRulesEditor } from '../../src/components/settings/SecurityRulesEditor'
 import { KioskSettingsEditor } from '../../src/components/settings/KioskSettingsEditor'
+import { InstallsVisibilityEditor } from '../../src/components/settings/InstallsVisibilityEditor'
 import { useSettings } from '../../src/providers/SettingsProvider'
 
 type MaintStatus = { type: 'idle' | 'loading' | 'success' | 'error'; message?: string }
@@ -206,6 +207,7 @@ export default function ClientSettingsPage() {
                         </span>
                       </div>
                     </div>
+                    <InstallsVisibilityEditor readOnly={!canEdit} />
                   </div>
                 </div>
               )}

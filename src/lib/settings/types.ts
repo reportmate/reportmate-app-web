@@ -76,7 +76,11 @@ export interface SecurityConfig {
   rules: SecurityRule[]
 }
 
+/** "auto" shows Installs once a device has reported Munki or Cimian. */
+export type ShowInstalls = "auto" | "on" | "off"
+
 export interface GeneralSettings {
+  showInstalls?: ShowInstalls
   fleetName?: string
   defaultPlatformFilter?: string
   /** ISO timestamp; absent/null means onboarding has not run. */
@@ -116,6 +120,8 @@ export interface SettingsResponse {
   schemaVersion: number
   updatedAt?: string
   updatedBy?: string | null
+  /** The Installs setting and its result. Absent from an API that predates it. */
+  installs?: { setting: ShowInstalls; hasData: boolean | null; show: boolean }
 }
 
 /** One row from the inventory discovery endpoint. */

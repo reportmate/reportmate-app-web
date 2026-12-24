@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState, useMemo, useRef } from "react"
+import { useShowInstalls } from "../../src/providers/SettingsProvider"
 import ErrorBoundary from "../../src/components/ErrorBoundary"
 import type { InstallStatsData } from "../../src/lib/modules/widgets/DashboardStats"
 import { RecentEventsTable } from "../../src/lib/modules/widgets/RecentEventsWidget"
@@ -151,6 +152,7 @@ export default function ClientDashboard() {
     return events.filter(event => isPlatformVisible(event.platform || 'Unknown'))
   }, [events, platformFilter, isPlatformVisible])
   
+  const showInstalls = useShowInstalls()
   const insightCtx: InsightContext = useMemo(() => ({ insights, platformFilter }), [insights, platformFilter])
 
   // Keep the latest view for the next visit
@@ -551,9 +553,11 @@ export default function ClientDashboard() {
       </ErrorBoundary>
 
       {/* Install Health replaces the Errors and Warnings tiles */}
-      <ErrorBoundary fallback={<div className="p-4 bg-red-50 dark:bg-red-900 text-red-700 dark:text-red-300 rounded">Error loading install health</div>}>
-        <InstallHealthHero ctx={insightCtx} />
-      </ErrorBoundary>
+      {showInstalls && (
+        <ErrorBoundary fallback={<div className="p-4 bg-red-50 dark:bg-red-900 text-red-700 dark:text-red-300 rounded">Error loading install health</div>}>
+          <InstallHealthHero ctx={insightCtx} />
+        </ErrorBoundary>
+      )}
 
       {/* Management Tools Logs, then Check-in Gaps at the foot of column 1 */}
       <ErrorBoundary fallback={<div className="p-4 bg-red-50 dark:bg-red-900 text-red-700 dark:text-red-300 rounded">Error loading management tools logs</div>}>
