@@ -43,6 +43,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # src/lib/api/schema.d.ts is generated from openapi/openapi.json, the spec
+      # of the API commit named in openapi/api-commit.
+      - name: Generated API types are current
+        run: pnpm api:check
+
       - name: Typecheck
         run: pnpm exec tsc --noEmit
 
