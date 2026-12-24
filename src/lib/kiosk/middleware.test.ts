@@ -15,6 +15,8 @@ const paths = [
   '/api/v1/dashboard/insights/appUsage?platform=all&days=30',
 ]
 
+const listed = 'reportmate-kiosk=test-kiosk-token-for-renewal'
+
 function request(path: string, method = 'GET', cookie?: string) {
   return new NextRequest(`https://display.example${path}`, {
     method,
@@ -42,7 +44,7 @@ describe('kiosk dashboard insight access', () => {
 
   it.each(paths)('lets an authenticated viewer read %s', async path => {
     for (const method of ['GET', 'HEAD']) {
-      const response = await middleware(request(path, method))
+      const response = await middleware(request(path, method, listed))
       expect(response.status).toBe(200)
       expect(response.headers.get('x-middleware-next')).toBe('1')
     }
@@ -50,7 +52,7 @@ describe('kiosk dashboard insight access', () => {
 
   it.each(['POST', 'PUT', 'PATCH', 'DELETE'])('refuses viewer %s requests', async method => {
     for (const path of paths) {
-      const response = await middleware(request(path, method))
+      const response = await middleware(request(path, method, listed))
       expect(response.status).toBe(403)
     }
   })
@@ -61,7 +63,7 @@ describe('kiosk dashboard insight access', () => {
     '/api/v1/dashboard/insights-admin',
     '/api/admin/devices/bulk-delete',
   ])('does not grant access to %s', async path => {
-    expect((await middleware(request(path))).status).toBe(403)
+    expect((await middleware(request(path, 'GET', listed))).status).toBe(403)
   })
 
   it.each(paths)('refuses an anonymous read of %s', async path => {
@@ -75,6 +77,22 @@ describe('kiosk dashboard insight access', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('x-middleware-next')).toBe('1')
     expect(response.cookies.get('next-auth.session-token')?.value).toBe('renewed-viewer-jwt')
+  })
+
+  it.each([
+    ['its token was removed', listed, 'screen:another-kiosk-token-still-listed'],
+    ['every token was removed', listed, ''],
+    ['it carries no pinned token', undefined, 'screen:test-kiosk-token-for-renewal'],
+  ])('ends a live viewer session when %s', async (_why, cookie, tokens) => {
+    process.env.KIOSK_TOKENS = tokens
+    const api = await middleware(request(paths[1], 'GET', cookie))
+    expect(api.status).toBe(401)
+    const page = await middleware(request('/events', 'GET', cookie))
+    expect(page.headers.get('location')).toContain('/auth/signin')
+    for (const response of [api, page]) {
+      expect(response.cookies.get('next-auth.session-token')?.maxAge).toBe(0)
+      expect(response.cookies.get('reportmate-kiosk')?.maxAge).toBe(0)
+    }
   })
 
   it('refuses mutations even when a valid kiosk cookie can renew the session', async () => {

@@ -86,6 +86,13 @@ export async function issueKioskSession(
   response.cookies.set({ name: kioskCookieName(opts.secure), value: opts.token, ...base })
 }
 
+/** Expire both kiosk cookies. `__Secure-` names are only cleared with `secure`. */
+export function endKioskSession(response: NextResponse, secure: boolean): void {
+  const base = { httpOnly: true, sameSite: 'lax' as const, secure, path: '/', maxAge: 0 }
+  response.cookies.set({ name: sessionCookieName(secure), value: '', ...base })
+  response.cookies.set({ name: kioskCookieName(secure), value: '', ...base })
+}
+
 /**
  * Routes a viewer may reach. Everything is read-only by construction: the
  * middleware also refuses any method other than GET/HEAD for a viewer.

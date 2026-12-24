@@ -101,11 +101,7 @@ export async function GET(
       console.error('[DEVICE API] Available env vars:', Object.keys(process.env))
       return NextResponse.json({
         error: 'API configuration error',
-        details: 'API_BASE_URL environment variable not configured',
-        debug: {
-          envVars: Object.keys(process.env).filter(k => k.includes('API')),
-          nodeEnv: process.env.NODE_ENV
-        }
+        details: 'API_BASE_URL environment variable not configured'
       }, { status: 500 })
     }
     
