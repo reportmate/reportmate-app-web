@@ -19,6 +19,8 @@ interface SettingsContextValue {
   securityConfig: SecurityConfig
   /** True when no settings doc exists yet OR onboarding hasn't completed. */
   isFirstTime: boolean
+  /** Whether to show the Installs section. The API decides; shown until it answers. */
+  showInstalls: boolean
   /** Whether a stored doc exists server-side. */
   exists: boolean
   isLoading: boolean
@@ -51,6 +53,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       settings,
       inventoryFields: settings.inventory?.fields ?? [],
       securityConfig: settings.security!,
+      showInstalls: data?.installs?.show !== false,
       isFirstTime: !exists || !onboarded,
       exists,
       isLoading,
@@ -74,4 +77,9 @@ export function useSettings(): SettingsContextValue {
  * widgets reused in isolation): returns defaults instead of throwing. */
 export function useSettingsOptional(): SettingsContextValue | null {
   return useContext(SettingsContext)
+}
+
+/** Whether to show the Installs section; true outside the provider. */
+export function useShowInstalls(): boolean {
+  return useSettingsOptional()?.showInstalls ?? true
 }
