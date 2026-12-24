@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { getInternalApiHeaders } from '@/lib/api-auth'
+import { getUserApiHeaders } from '@/lib/api-token'
 import { requireAdmin } from '@/lib/auth-roles'
 
 export const dynamic = 'force-dynamic'
@@ -21,7 +21,8 @@ export async function DELETE(request: Request) {
       )
     }
 
-    const headers = getInternalApiHeaders()
+    const headers = await getUserApiHeaders(request)
+    if (headers instanceof NextResponse) return headers
     const response = await fetch(
       `${apiBaseUrl}/api/v1/admin/installs/clear-errors?days=${encodeURIComponent(days)}`,
       { method: 'DELETE', headers, cache: 'no-store' }

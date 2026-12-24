@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server"
-import { getInternalApiHeaders } from "@/lib/api-auth"
+import { getUserApiHeaders } from "@/lib/api-token"
 import { requireAdmin } from "@/lib/auth-roles"
 
 export const dynamic = "force-dynamic"
@@ -16,12 +16,15 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: "API_BASE_URL not configured" }, { status: 500 })
     }
 
+    const headers = await getUserApiHeaders(request)
+    if (headers instanceof NextResponse) return headers
+
     const { searchParams } = new URL(request.url)
     const includeArchived = searchParams.get("include_archived") || "false"
 
     const response = await fetch(
       `${apiBaseUrl}/api/v1/settings/inventory/discover?include_archived=${encodeURIComponent(includeArchived)}`,
-      { method: "GET", headers: getInternalApiHeaders(), cache: "no-store" }
+      { method: "GET", headers, cache: "no-store" }
     )
 
     const data = await response.json()

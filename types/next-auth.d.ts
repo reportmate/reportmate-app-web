@@ -36,5 +36,8 @@ declare module "next-auth/jwt" {
     tenantId?: string
     accessToken?: string
     refreshToken?: string
+    apiAccessToken?: string
+    apiRefreshToken?: string
+    apiExpiresAt?: number
   }
 }

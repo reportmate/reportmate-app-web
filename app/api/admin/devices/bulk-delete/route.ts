@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getInternalApiHeaders } from '@/lib/api-auth'
+import { getUserApiHeaders } from '@/lib/api-token'
 import { requireAdmin } from '@/lib/auth-roles'
 
 export const dynamic = 'force-dynamic'
@@ -56,7 +56,8 @@ export async function POST(request: NextRequest) {
     )
   }
 
-  const headers = getInternalApiHeaders()
+  const headers = await getUserApiHeaders(request)
+  if (headers instanceof NextResponse) return headers
   const results: BulkResult[] = []
 
   for (const serialNumber of cleaned) {

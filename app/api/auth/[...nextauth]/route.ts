@@ -2,6 +2,7 @@ import NextAuth from "next-auth"
 import AzureADProvider from "next-auth/providers/azure-ad"
 import type { NextAuthOptions } from "next-auth"
 import { activeRoles, rolesFromIdToken } from "../../../../lib/auth-roles"
+import { apiScope, currentApiTokens } from "../../../../lib/api-token"
 
 // Build authOptions at module level but defer provider creation
 const authOptions: NextAuthOptions = {
@@ -14,7 +15,10 @@ const authOptions: NextAuthOptions = {
       idToken: true,
       authorization: {
         params: {
-          scope: "openid profile email"
+          // With an API scope set, sign-in also returns an access token for
+          // the API and a refresh token to renew it.
+          scope: ["openid profile email", apiScope() && `offline_access ${apiScope()}`]
+            .filter(Boolean).join(" ")
         }
       },
       profile(profile) {
@@ -50,6 +54,14 @@ const authOptions: NextAuthOptions = {
             })
           : []
         token.rolesAt = Math.floor(Date.now() / 1000)
+        if (account.provider === "azure-ad" && apiScope()) {
+          token.apiAccessToken = account.access_token
+          token.apiRefreshToken = account.refresh_token
+          token.apiExpiresAt = account.expires_at
+        }
+      } else if (token.apiRefreshToken) {
+        const renewed = await currentApiTokens(token)
+        if (renewed) Object.assign(token, renewed)
       }
       return token
     },
