@@ -1,12 +1,15 @@
 "use client"
 
-import { useState, useEffect, Suspense, useMemo, useCallback, useTransition } from 'react'
+import { ExportCsvButton } from "@/src/components/ui/ExportCsvButton"
+import { PageFrameSkeleton } from "@/src/components/ui/PageFrameSkeleton"
+import { LoadingProgress } from "@/src/components/ui/LoadingProgress"
+import { useState, useEffect, useRef, Suspense, useMemo, useCallback, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { formatRelativeTime } from '@/src/lib/time'
 import { categorizeDevicesByInstallStatus, getDeviceInstallItems, aggregateStatusMessages, getItemMessage, getItemTimestamp, isErrorItem, isWarningItem, isPendingItem, isSuccessItem, matchesItemStatus, type ItemStatusFilter } from '@/src/hooks/useInstallsData'
 import { runLevelWarnings } from '@/src/lib/installs/status'
-import { calculateDeviceStatus } from '@/src/lib/data-processing'
+import { isStored, reportDeviceStatus, type InventoryState, type ReportDeviceStatus } from '@/src/lib/data-processing'
 import { InstallErrorsWidget, InstallWarningsWidget, SelectedItemMessages } from '@/src/components/widgets/InstallMessages'
 import { CopyButton } from '@/src/components/ui/CopyButton'
 import { PlatformBadge } from '@/src/components/ui/PlatformBadge'
@@ -14,6 +17,124 @@ import { getDevicePlatform, usePlatformFilterSafe } from '@/src/providers/Platfo
 import { CollapsibleSection } from '@/src/components/ui/CollapsibleSection'
 import { useScrollCollapse } from '@/src/hooks/useScrollCollapse'
 import DeviceFilters, { FilterOptions as SharedFilterOptions } from '@/src/components/shared/DeviceFilters'
+import { hasManagedItem, isSilentAgent, SILENT_AGENT_DAYS, installAgent, installAgentFromParam, INSTALL_AGENT_LABELS, type InstallAgent } from '@/src/lib/dashboard/reportRules'
+import { cachedAt, peekCached, rememberCached, trackedFetch } from '@/src/lib/data-cache'
+import { RefreshErrorBanner } from '@/src/components/ui/RefreshErrorBanner'
+import { SkeletonTimeout } from "@/src/components/ui/SkeletonTimeout"
+import { csvCell } from '@/src/lib/csv'
+
+// The filters payload (~17 MB) is kept parsed in memory for the tab, so a
+// return visit seeds from it instantly. Never stringified, never retried.
+const INSTALLS_FILTERS_URL = '/api/v1/installs/filters'
+// Helper function to classify item status
+const classifyItemStatus = (item: any): 'installed' | 'pending' | 'error' | 'warning' | 'removed' => {
+  const status = (item.currentStatus || item.status || '').toLowerCase()
+  
+  // Check for errors first
+  if (status.includes('error') || status.includes('failed') || status.includes('problem') || status === 'needs_reinstall') {
+    return 'error'
+  }
+  // Check for warnings
+  if (status.includes('warning') || status === 'needs-attention') {
+    return 'warning'
+  }
+  // Check for pending removals (separate from other pending)
+  if (status.includes('will-be-removed') || status.includes('removal-requested')) {
+    return 'removed'
+  }
+  // Check for other pending statuses
+  if (status.includes('will-be-installed') || status.includes('update-available') || 
+      status.includes('update_available') || status.includes('pending') || status.includes('scheduled') || 
+      status === 'managed-update-available') {
+    return 'pending'
+  }
+  // Everything else is installed
+  return 'installed'
+}
+
+/**
+ * One Config Report row per device with Munki or Cimian data. Pure, so a
+ * background refresh of the devices can rebuild the report without resetting
+ * the page.
+ */
+function buildConfigReport(devices: any[]): any[] {
+  return devices.map((device: any) => {
+    const cimianConfig = device.modules?.installs?.cimian
+    const munkiConfig = device.modules?.installs?.munki
+    
+    // Prefer Cimian over Munki
+    const config = cimianConfig || munkiConfig
+    const isCimian = !!cimianConfig
+    
+    // Use pre-computed item counts from API (falls back to counting items if available)
+    const counts = config?.itemCounts
+    let installedCount = 0
+    let pendingCount = 0
+    let errorCount = 0
+    let warningCount = 0
+    let removedCount = 0
+    let totalPackages = 0
+    
+    if (counts) {
+      // Use server-side pre-computed counts
+      installedCount = counts.installed || 0
+      pendingCount = counts.pending || 0
+      errorCount = counts.error || 0
+      warningCount = counts.warning || 0
+      removedCount = counts.removed || 0
+      totalPackages = counts.total || 0
+    } else if (config?.items) {
+      // Fallback: count from items array (legacy responses)
+      const items = config.items || []
+      totalPackages = items.length
+      items.forEach((item: any) => {
+        const classification = classifyItemStatus(item)
+        switch (classification) {
+          case 'installed': installedCount++; break
+          case 'pending': pendingCount++; break
+          case 'error': errorCount++; break
+          case 'warning': warningCount++; break
+          case 'removed': removedCount++; break
+        }
+      })
+    }
+    
+    // Get most recent session
+    const sessions = config?.sessions || []
+    const latestSession = sessions.length > 0 ? sessions[0] : null
+    
+    return {
+      deviceId: device.deviceId,
+      serialNumber: device.serialNumber,
+      deviceName: device.modules?.inventory?.deviceName || device.serialNumber,
+      assetTag: device.modules?.inventory?.assetTag || '',
+      usage: device.modules?.inventory?.usage || 'Unknown',
+      catalog: device.modules?.inventory?.catalog || 'Unknown',
+      room: device.modules?.inventory?.location || 'Unknown',
+      location: device.modules?.inventory?.location || 'Unknown',
+      fleet: device.modules?.inventory?.fleet || 'Unknown',
+      // Platform detection: use device.platform first, then derive from configType (Cimian=Windows, Munki=macOS)
+      platform: device.platform || (isCimian ? 'Windows' : munkiConfig ? 'macOS' : 'Unknown'),
+      lastSeen: device.lastSeen,
+      inventoryState: device.inventoryState ?? null,
+      // Config data - Cimian has config sub-object, Munki has fields at root
+      configType: isCimian ? 'Cimian' : (munkiConfig ? 'Munki' : 'None'),
+      clientIdentifier: cimianConfig?.config?.ClientIdentifier || munkiConfig?.clientIdentifier || 'N/A',
+      softwareRepoUrl: cimianConfig?.config?.SoftwareRepoURL || munkiConfig?.softwareRepoURL || 'N/A',
+      version: config?.version || 'N/A',
+      lastSessionStatus: latestSession?.status || 'N/A',
+      totalPackagesManaged: totalPackages,
+      // Item counts by status
+      installedCount,
+      pendingCount,
+      errorCount,
+      warningCount,
+      removedCount
+    }
+  }).filter(d => d.configType !== 'None')
+}
+
+const cachedFilters = () => peekCached<any>(INSTALLS_FILTERS_URL)
 
 // Force dynamic rendering
 export const dynamic = 'force-dynamic'
@@ -41,6 +162,7 @@ interface InstallRecord {
   serialNumber: string
   assetTag?: string
   lastSeen: string
+  inventoryState?: InventoryState | null
   name: string
   version?: string
   status?: string
@@ -55,6 +177,9 @@ interface InstallRecord {
   manifest?: string
   raw?: any
 }
+
+type DeviceStatusFilterValue = ReportDeviceStatus
+const deviceStatusOf = reportDeviceStatus
 
 // One place for everything the errors / warnings / pending / successes
 // drill-down renders differently. Successes are the packages that actually
@@ -147,16 +272,29 @@ const STATUS_VIEW_COPY: Record<Exclude<ItemStatusFilter, 'all'>, {
   },
 }
 
+const URL_STATUS_FILTERS = ['errors', 'warnings', 'pending', 'success'] as const
+const urlStatusFilter = (value: string | null): ItemStatusFilter =>
+  (URL_STATUS_FILTERS as readonly string[]).includes(value || '') ? (value as ItemStatusFilter) : 'all'
+
 function InstallsPageContent() {
+  const searchParams = useSearchParams()
+  const router = useRouter()
+  // Deep-link state read once for the initial render, so the state->URL sync
+  // below starts in agreement with the URL instead of rewriting it.
+  const initialFilter = urlStatusFilter(searchParams.get('filter'))
+  const initialItem = (searchParams.get('item') || '').trim()
   const [installs, setInstalls] = useState<InstallRecord[]>([])
   const [loading, setLoading] = useState(false)
-  const [filtersLoading, setFiltersLoading] = useState(true)
+  const [filtersLoading, setFiltersLoading] = useState(() => cachedFilters() === undefined)
+  // A failed background refresh keeps the cached filters and shows the banner.
+  const [refreshError, setRefreshError] = useState<string | null>(null)
+  const [retrying, setRetrying] = useState(false)
   const [loadingProgress, setLoadingProgress] = useState({ current: 0, total: 0 })
   const [loadingMessage, setLoadingMessage] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
-  const [searchQuery, setSearchQuery] = useState('')
+  const [searchQuery, setSearchQuery] = useState(initialFilter !== 'all' ? initialItem : '')
   const [filtersExpanded, setFiltersExpanded] = useState(false) // Collapsed by default since Config Report is default view
-  const [devices, setDevices] = useState<any[]>([])
+  const [devices, setDevices] = useState<any[]>(() => (Array.isArray(cachedFilters()?.devices) ? cachedFilters().devices : []))
   const [, startTransition] = useTransition() // For non-blocking state updates
   const [isConfigReport, setIsConfigReport] = useState(false)
   const [configReportData, setConfigReportData] = useState<any[]>([])
@@ -176,18 +314,38 @@ function InstallsPageContent() {
   const [errorTableSort, setErrorTableSort] = useState<{ column: string; direction: 'asc' | 'desc' }>({ column: 'count', direction: 'desc' })
   const [warningTableSort, setWarningTableSort] = useState<{ column: string; direction: 'asc' | 'desc' }>({ column: 'count', direction: 'desc' })
   const [pendingTableSort, setPendingTableSort] = useState<{ column: string; direction: 'asc' | 'desc' }>({ column: 'count', direction: 'desc' })
+  // Sorting state for the by-device status tables (errors/warnings/pending/successes).
+  // Newest check-in first by default: the freshest problem is the one to act on.
+  type DeviceTableColumn = 'device' | 'packages' | 'manifest' | 'lastSeen'
+  const [deviceTableSort, setDeviceTableSort] = useState<{ column: DeviceTableColumn; direction: 'asc' | 'desc' }>({ column: 'lastSeen', direction: 'desc' })
+  const toggleDeviceTableSort = (column: DeviceTableColumn) => {
+    setDeviceTableSort(prev => {
+      if (prev.column === column) return { column, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
+      // Dates and counts read best largest-first; names and manifests A to Z.
+      return { column, direction: column === 'lastSeen' || column === 'packages' ? 'desc' : 'asc' }
+    })
+  }
   
   // Status filter state - items filter (errors, warnings, pending, successes)
-  const [itemsStatusFilter, setItemsStatusFilter] = useState<ItemStatusFilter>('all')
+  const [itemsStatusFilter, setItemsStatusFilter] = useState<ItemStatusFilter>(initialFilter)
+  // `item=<name>` without a status filter: devices that manage that item.
+  // With a status filter the item is the selected item, i.e. searchQuery.
+  const [itemFilter, setItemFilter] = useState(initialFilter === 'all' ? initialItem : '')
+  // `stale=1`: devices whose install agent has been silent > SILENT_AGENT_DAYS
+  const [staleOnly, setStaleOnly] = useState(searchParams.get('stale') === '1')
+  // `agent=munki|cimian`: every view narrowed to devices on that install agent
+  // (Munki = macOS, Cimian = Windows), combined with filter= and stale=.
+  const [agentFilter, setAgentFilter] = useState<InstallAgent | null>(installAgentFromParam(searchParams.get('agent')))
+  const [staleAgents, setStaleAgents] = useState<any[]>(() => (Array.isArray(cachedFilters()?.staleAgents) ? cachedFilters().staleAgents : []))
   // Device status filter (active, stale, missing)
-  const [deviceStatusFilter, setDeviceStatusFilter] = useState<'all' | 'active' | 'stale' | 'missing'>('all')
+  const [deviceStatusFilter, setDeviceStatusFilter] = useState<'all' | DeviceStatusFilterValue>('all')
   // Install status filter (installed, pending, warnings, errors, removed)
   const [installStatusFilter, setInstallStatusFilter] = useState<'all' | 'installed' | 'pending' | 'warnings' | 'errors' | 'removed'>('all')
   // Widgets accordion state
   const [widgetsExpanded, setWidgetsExpanded] = useState(true)
   // How the errors/warnings drill-down is grouped: one row per device, or one
   // row per distinct message so every message is readable without drilling in
-  const [statusView, setStatusView] = useState<'devices' | 'messages'>('devices')
+  const [statusView, setStatusView] = useState<'devices' | 'messages'>(searchParams.get('view') === 'messages' ? 'messages' : 'devices')
   // Message rows cap their device list; this tracks the ones expanded in place
   const [expandedMessages, setExpandedMessages] = useState<Set<string>>(new Set())
 
@@ -195,15 +353,13 @@ function InstallsPageContent() {
     { filters: filtersExpanded, widgets: widgetsExpanded },
     { enabled: !loading && !filtersLoading }
   )
-  const searchParams = useSearchParams()
-  const router = useRouter()
   const { platformFilter, isPlatformVisible } = usePlatformFilterSafe()
 
   // Apply global platform filter (?platform=mac or ?platform=win)
   // For installs: mac = only devices with Munki data, win = only devices with Cimian data
   // Declared early to avoid temporal dead zone when referenced in handleConfigReport
   const platformFilteredDevices = useMemo(() => {
-    if (platformFilter === 'all') return devices
+    if (platformFilter === 'all' && !agentFilter) return devices
     return devices.filter((device: any) => {
       let platform = getDevicePlatform(device)
       // Installs-specific fallback: use install manager presence when generic platform detection fails
@@ -211,9 +367,24 @@ function InstallsPageContent() {
         if (device.modules?.installs?.cimian) platform = 'Windows'
         else if (device.modules?.installs?.munki) platform = 'macOS'
       }
-      return isPlatformVisible(platform)
+      if (agentFilter && installAgent({ platform, modules: device.modules }) !== agentFilter) return false
+      return platformFilter === 'all' || isPlatformVisible(platform)
     })
-  }, [devices, platformFilter, isPlatformVisible])
+  }, [devices, platformFilter, isPlatformVisible, agentFilter])
+
+  // Serials of the devices the `item` and `stale` deep links keep
+  const itemFilterSerials = useMemo(() => {
+    if (!itemFilter) return null
+    return new Set(platformFilteredDevices
+      .filter((d: any) => hasManagedItem(getDeviceInstallItems(d), itemFilter))
+      .map((d: any) => d.serialNumber))
+  }, [platformFilteredDevices, itemFilter])
+  const staleSerials = useMemo(() => {
+    if (!staleOnly) return null
+    // Platform comes from the device list; staleAgents[].platform is often empty
+    const visible = new Set(platformFilteredDevices.map((d: any) => d.serialNumber))
+    return new Set(staleAgents.filter(isSilentAgent).map((a: any) => a.serialNumber).filter((sn: string) => visible.has(sn)))
+  }, [staleAgents, staleOnly, platformFilteredDevices])
 
   // Filter state
   const [selectedInstalls, setSelectedInstalls] = useState<string[]>([])
@@ -235,7 +406,7 @@ function InstallsPageContent() {
     platforms: string[]
   }>({ installs: [], usages: [], catalogs: [], rooms: [], fleets: [], areas: [], platforms: [] })
 
-  const [filterOptions, setFilterOptions] = useState<FilterOptions>({
+  const [filterOptions, setFilterOptions] = useState<FilterOptions>(() => cachedFilters() ?? {
     managedInstalls: [],
     otherInstalls: [],
     totalManagedInstalls: 0,
@@ -308,14 +479,19 @@ function InstallsPageContent() {
     setSelectedPlatforms([])
     setSearchQuery('')
     setItemsStatusFilter('all')
+    setItemFilter('')
+    setStaleOnly(false)
+    setAgentFilter(null)
     setWidgetsExpanded(true)
   }
 
   // Fetch filter options
   const fetchFilterOptions = useCallback(async () => {
     let progressInterval: NodeJS.Timeout | null = null
+    const hasCache = cachedFilters() !== undefined
     try {
-      setFiltersLoading(true)
+      // With cached filters on screen, refresh in the background, no skeleton.
+      if (!hasCache) setFiltersLoading(true)
       setError(null) // Clear any previous errors
       
       // NOTE: sessionStorage caching DISABLED - was causing 60+ second UI freeze
@@ -357,14 +533,14 @@ function InstallsPageContent() {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 120000)
       
-      const response = await fetch('/api/v1/installs/filters', {
+      const response = await trackedFetch(INSTALLS_FILTERS_URL, {
         cache: 'no-store',
         credentials: 'include',
         headers: {
           'Cache-Control': 'no-cache'
         },
         signal: controller.signal
-      })
+      }, { background: hasCache })
       
       clearTimeout(timeoutId)
       
@@ -395,7 +571,10 @@ function InstallsPageContent() {
       // Get the actual device count from the response
       const _actualDeviceCount = data.devicesWithData || 0
       
+      rememberCached(INSTALLS_FILTERS_URL, data)
+      setRefreshError(null)
       setFilterOptions(data)
+      setStaleAgents(Array.isArray(data.staleAgents) ? data.staleAgents : [])
       
       // Extract device data from same response (no second API call needed)
       // Use startTransition to make this non-blocking - allows UI to update while processing
@@ -416,6 +595,11 @@ function InstallsPageContent() {
                 return
       }
       console.error('[INSTALLS PAGE] Error fetching filter options:', error)
+      // Keep the cached filters on screen when a background refresh fails.
+      if (hasCache) {
+        setRefreshError(error instanceof Error ? error.message : String(error))
+        return
+      }
       setError(error instanceof Error ? error.message : 'Failed to load filter options. Please check API connectivity.')
       setLoadingProgress({ current: 0, total: 0 })
     } finally {
@@ -423,6 +607,7 @@ function InstallsPageContent() {
         clearInterval(progressInterval)
       }
       setFiltersLoading(false)
+      setRetrying(false)
     }
   }, [])
 
@@ -560,32 +745,6 @@ function InstallsPageContent() {
            !arraysEqual(selectedPlatforms, lastAppliedFilters.platforms)
   }, [selectedInstalls, selectedUsages, selectedCatalogs, selectedRooms, selectedFleets, selectedAreas, selectedPlatforms, lastAppliedFilters, installs.length])
   
-  // Helper function to classify item status
-  const classifyItemStatus = (item: any): 'installed' | 'pending' | 'error' | 'warning' | 'removed' => {
-    const status = (item.currentStatus || item.status || '').toLowerCase()
-    
-    // Check for errors first
-    if (status.includes('error') || status.includes('failed') || status.includes('problem') || status === 'needs_reinstall') {
-      return 'error'
-    }
-    // Check for warnings
-    if (status.includes('warning') || status === 'needs-attention') {
-      return 'warning'
-    }
-    // Check for pending removals (separate from other pending)
-    if (status.includes('will-be-removed') || status.includes('removal-requested')) {
-      return 'removed'
-    }
-    // Check for other pending statuses
-    if (status.includes('will-be-installed') || status.includes('update-available') || 
-        status.includes('update_available') || status.includes('pending') || status.includes('scheduled') || 
-        status === 'managed-update-available') {
-      return 'pending'
-    }
-    // Everything else is installed
-    return 'installed'
-  }
-
   // Config Report handler - now the default view
   const handleConfigReport = useCallback(async () => {
     if (platformFilteredDevices.length === 0) return // Guard against empty devices
@@ -596,80 +755,7 @@ function InstallsPageContent() {
       setFiltersExpanded(false)
       setSearchQuery('')
       
-      // Process devices to extract config data with item counts
-      const configData = platformFilteredDevices.map(device => {
-        const cimianConfig = device.modules?.installs?.cimian
-        const munkiConfig = device.modules?.installs?.munki
-        
-        // Prefer Cimian over Munki
-        const config = cimianConfig || munkiConfig
-        const isCimian = !!cimianConfig
-        
-        // Use pre-computed item counts from API (falls back to counting items if available)
-        const counts = config?.itemCounts
-        let installedCount = 0
-        let pendingCount = 0
-        let errorCount = 0
-        let warningCount = 0
-        let removedCount = 0
-        let totalPackages = 0
-        
-        if (counts) {
-          // Use server-side pre-computed counts
-          installedCount = counts.installed || 0
-          pendingCount = counts.pending || 0
-          errorCount = counts.error || 0
-          warningCount = counts.warning || 0
-          removedCount = counts.removed || 0
-          totalPackages = counts.total || 0
-        } else if (config?.items) {
-          // Fallback: count from items array (legacy responses)
-          const items = config.items || []
-          totalPackages = items.length
-          items.forEach((item: any) => {
-            const classification = classifyItemStatus(item)
-            switch (classification) {
-              case 'installed': installedCount++; break
-              case 'pending': pendingCount++; break
-              case 'error': errorCount++; break
-              case 'warning': warningCount++; break
-              case 'removed': removedCount++; break
-            }
-          })
-        }
-        
-        // Get most recent session
-        const sessions = config?.sessions || []
-        const latestSession = sessions.length > 0 ? sessions[0] : null
-        
-        return {
-          deviceId: device.deviceId,
-          serialNumber: device.serialNumber,
-          deviceName: device.modules?.inventory?.deviceName || device.serialNumber,
-          assetTag: device.modules?.inventory?.assetTag || '',
-          usage: device.modules?.inventory?.usage || 'Unknown',
-          catalog: device.modules?.inventory?.catalog || 'Unknown',
-          room: device.modules?.inventory?.location || 'Unknown',
-          location: device.modules?.inventory?.location || 'Unknown',
-          fleet: device.modules?.inventory?.fleet || 'Unknown',
-          // Platform detection: use device.platform first, then derive from configType (Cimian=Windows, Munki=macOS)
-          platform: device.platform || (isCimian ? 'Windows' : munkiConfig ? 'macOS' : 'Unknown'),
-          lastSeen: device.lastSeen,
-          // Config data - Cimian has config sub-object, Munki has fields at root
-          configType: isCimian ? 'Cimian' : (munkiConfig ? 'Munki' : 'None'),
-          clientIdentifier: cimianConfig?.config?.ClientIdentifier || munkiConfig?.clientIdentifier || 'N/A',
-          softwareRepoUrl: cimianConfig?.config?.SoftwareRepoURL || munkiConfig?.softwareRepoURL || 'N/A',
-          version: config?.version || 'N/A',
-          lastSessionStatus: latestSession?.status || 'N/A',
-          totalPackagesManaged: totalPackages,
-          // Item counts by status
-          installedCount,
-          pendingCount,
-          errorCount,
-          warningCount,
-          removedCount
-        }
-      }).filter(d => d.configType !== 'None')
+      const configData = buildConfigReport(platformFilteredDevices)
       
       setConfigReportData(configData)
       setIsConfigReport(true)
@@ -695,6 +781,8 @@ function InstallsPageContent() {
     setLastAppliedFilters({ installs: [], usages: [], catalogs: [], rooms: [], fleets: [], areas: [], platforms: [] })
     setSearchQuery('')
     setItemsStatusFilter('all')
+    setItemFilter('')
+    setStaleOnly(false)
     setDeviceStatusFilter('all')
     setInstallStatusFilter('all')
     // Clear selected filters
@@ -725,19 +813,15 @@ function InstallsPageContent() {
   // Filter and sort config report data
   const filteredConfigData = useMemo(() => {
     let filtered = [...configReportData]
+
+    // Deep-link filters: managed item, silent install agent
+    if (itemFilterSerials) filtered = filtered.filter(device => itemFilterSerials.has(device.serialNumber))
+    if (staleSerials) filtered = filtered.filter(device => staleSerials.has(device.serialNumber))
     
     // Apply device status filter (Active/Stale/Missing based on lastSeen)
     if (deviceStatusFilter !== 'all') {
-      const now = new Date()
       filtered = filtered.filter(device => {
-        if (!device.lastSeen) return deviceStatusFilter === 'missing'
-        const lastSeenDate = new Date(device.lastSeen)
-        const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-        
-        if (deviceStatusFilter === 'active') return hoursSinceLastSeen <= 24
-        if (deviceStatusFilter === 'stale') return hoursSinceLastSeen > 24 && hoursSinceLastSeen <= 168
-        if (deviceStatusFilter === 'missing') return hoursSinceLastSeen > 168
-        return true
+        return deviceStatusOf(device) === deviceStatusFilter
       })
     }
     
@@ -843,28 +927,21 @@ function InstallsPageContent() {
     })
     
     return filtered
-  }, [configReportData, deviceStatusFilter, installStatusFilter, selectedManifest, selectedSoftwareRepo, selectedMunkiVersion, selectedCimianVersion, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms, searchQuery, sortColumn, sortDirection])
+  }, [configReportData, itemFilterSerials, staleSerials, deviceStatusFilter, installStatusFilter, selectedManifest, selectedSoftwareRepo, selectedMunkiVersion, selectedCimianVersion, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms, searchQuery, sortColumn, sortDirection])
   
   // Filter installs based on search query AND inventory filters AND device status AND install status
   const filteredInstalls = useMemo(() => {
     let filtered = installs
+
+    // agent= narrows the generated report too (Munki rows are macOS, Cimian Windows)
+    if (agentFilter) {
+      filtered = filtered.filter(install => installAgent({ platform: install.platform }) === agentFilter)
+    }
     
     // Apply device status filter (Active/Stale/Missing based on lastSeen)
     if (deviceStatusFilter !== 'all') {
-      const now = new Date()
       filtered = filtered.filter(install => {
-        if (!install.lastSeen) return deviceStatusFilter === 'missing'
-        const lastSeenDate = new Date(install.lastSeen)
-        const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-        
-        if (deviceStatusFilter === 'active') {
-          return hoursSinceLastSeen <= 24 // Active = seen in last 24 hours
-        } else if (deviceStatusFilter === 'stale') {
-          return hoursSinceLastSeen > 24 && hoursSinceLastSeen <= 168 // Stale = 1-7 days
-        } else if (deviceStatusFilter === 'missing') {
-          return hoursSinceLastSeen > 168 // Missing = not seen in 7+ days
-        }
-        return true
+        return deviceStatusOf(install) === deviceStatusFilter
       })
     }
     
@@ -976,7 +1053,7 @@ function InstallsPageContent() {
     })
 
     return sorted
-  }, [installs, searchQuery, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms, deviceStatusFilter, installStatusFilter, sortColumn, sortDirection])
+  }, [installs, searchQuery, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms, deviceStatusFilter, installStatusFilter, sortColumn, sortDirection, agentFilter])
 
   useEffect(() => {
     fetchFilterOptions()
@@ -994,6 +1071,14 @@ function InstallsPageContent() {
     }
   }, [platformFilteredDevices.length, isConfigReport, configReportData.length, hasGeneratedReport, itemsStatusFilter, handleConfigReport])
 
+  // A background refresh of the devices rebuilds the Config Report in place,
+  // without the reset handleConfigReport does (search, filters, loading state).
+  useEffect(() => {
+    if (!isConfigReport || platformFilteredDevices.length === 0) return
+    setConfigReportData(buildConfigReport(platformFilteredDevices))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platformFilteredDevices])
+
   // Re-generate config report when platform filter changes
   useEffect(() => {
     if (platformFilteredDevices.length > 0 && isConfigReport) {
@@ -1002,18 +1087,62 @@ function InstallsPageContent() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platformFilter])
 
-  // Handle URL filter parameter (from dashboard click-through)
+  // URL is canonical for the drill-down (`filter`, `view`, `item`, `stale`);
+  // defaults are omitted and unrelated params (platform, from) are kept.
+  // Query strings this page wrote itself, so the URL->state effect does not
+  // feed an older write back over newer state (e.g. while typing a search).
+  const ownUrlWritesRef = useRef<Set<string>>(new Set())
+  const currentQuery = searchParams.toString()
+
+  // URL -> state: applies a URL that changed from outside (dashboard
+  // click-through, back/forward). The first render already read it.
+  const lastAppliedQueryRef = useRef(currentQuery)
   useEffect(() => {
-    const filterParam = searchParams.get('filter')
-    if (filterParam === 'errors' || filterParam === 'warnings' || filterParam === 'pending' || filterParam === 'success') {
-      setItemsStatusFilter(filterParam)
-      // Collapse regular filters when viewing status-filtered view
-      setFiltersExpanded(false)
-    } else {
-      setItemsStatusFilter('all')
-    }
+    if (lastAppliedQueryRef.current === currentQuery) return
+    lastAppliedQueryRef.current = currentQuery
+    if (ownUrlWritesRef.current.delete(currentQuery)) return
+    const filterParam = urlStatusFilter(searchParams.get('filter'))
+    const itemParam = (searchParams.get('item') || '').trim()
+    setItemsStatusFilter(filterParam)
+    // Collapse regular filters when viewing status-filtered view
+    if (filterParam !== 'all') setFiltersExpanded(false)
     setStatusView(searchParams.get('view') === 'messages' ? 'messages' : 'devices')
-  }, [searchParams])
+    if (filterParam !== 'all') {
+      setSearchQuery(itemParam)
+      setItemFilter('')
+    } else {
+      setItemFilter(itemParam)
+    }
+    setStaleOnly(searchParams.get('stale') === '1')
+    setAgentFilter(installAgentFromParam(searchParams.get('agent')))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentQuery])
+
+  // Collapse the regular filters when the page opens on a status view
+  useEffect(() => {
+    if (initialFilter !== 'all') setFiltersExpanded(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // state -> URL
+  const urlItem = itemsStatusFilter !== 'all' ? searchQuery.trim() : itemFilter
+  useEffect(() => {
+    const params = new URLSearchParams(searchParams.toString())
+    const set = (key: string, value: string | null) => {
+      if (value) params.set(key, value)
+      else params.delete(key)
+    }
+    set('filter', itemsStatusFilter !== 'all' ? itemsStatusFilter : null)
+    set('view', statusView === 'messages' ? 'messages' : null)
+    set('item', urlItem || null)
+    set('stale', staleOnly ? '1' : null)
+    set('agent', agentFilter)
+    const next = params.toString()
+    if (next === searchParams.toString()) return
+    ownUrlWritesRef.current.add(next)
+    router.replace(next ? `/installs?${next}` : '/installs', { scroll: false })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemsStatusFilter, statusView, urlItem, staleOnly, agentFilter])
 
   const toggleExpandedMessage = useCallback((key: string) => {
     setExpandedMessages(prev => {
@@ -1024,41 +1153,31 @@ function InstallsPageContent() {
     })
   }, [])
 
-  // URL is canonical for the drill-down; defaults are omitted
-  const replaceInstallsUrl = useCallback((mutate: (params: URLSearchParams) => void) => {
-    const params = new URLSearchParams(searchParams.toString())
-    mutate(params)
-    const query = params.toString()
-    router.replace(query ? `/installs?${query}` : '/installs', { scroll: false })
-  }, [router, searchParams])
-
+  // The state -> URL effect above writes `view` and `filter`
   const selectStatusView = useCallback((view: 'devices' | 'messages') => {
     setStatusView(view)
-    replaceInstallsUrl(params => {
-      if (view === 'messages') params.set('view', 'messages')
-      else params.delete('view')
-    })
-  }, [replaceInstallsUrl])
+  }, [])
 
   const selectStatusFilter = useCallback((status: ItemStatusFilter) => {
     setItemsStatusFilter(status)
-    replaceInstallsUrl(params => {
-      if (status === 'all') params.delete('filter')
-      else params.set('filter', status)
-    })
-  }, [replaceInstallsUrl])
+    // A status view selects its item through the search box instead
+    if (status !== 'all') setItemFilter('')
+  }, [])
 
   // Categorize devices by install status (for filtered views)
   const { devicesWithErrors, devicesWithWarnings, devicesWithPending, devicesWithSuccess } = useMemo(() => {
-    return categorizeDevicesByInstallStatus(platformFilteredDevices)
+    // A stored device's install errors and warnings are not a fault anyone
+    // can act on until it is deployed, the same rule the dashboard tiles use.
+    return categorizeDevicesByInstallStatus(
+      platformFilteredDevices.filter((d: any) => !isStored(d?.inventoryState))
+    )
   }, [platformFilteredDevices])
 
   // Calculate device status counts (Active/Stale/Missing)
   // Counts should reflect data with OTHER filters applied (not deviceStatusFilter itself)
   // This makes the counts dynamic - showing what would match if you clicked that status
   const deviceStatusCounts = useMemo(() => {
-    const counts = { active: 0, stale: 0, missing: 0 }
-    const now = new Date()
+    const counts = { active: 0, stale: 0, missing: 0, storage: 0 }
     
     // If we're in config report mode with data, count from configReportData with other filters applied
     if (isConfigReport && configReportData.length > 0) {
@@ -1137,16 +1256,7 @@ function InstallsPageContent() {
       
       // Now count device statuses from the filtered data
       dataToCount.forEach(device => {
-        if (!device.lastSeen) {
-          counts.missing++
-          return
-        }
-        const lastSeenDate = new Date(device.lastSeen)
-        const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-        
-        if (hoursSinceLastSeen <= 24) counts.active++
-        else if (hoursSinceLastSeen <= 168) counts.stale++
-        else counts.missing++
+        counts[deviceStatusOf(device)]++
       })
       return counts
     }
@@ -1225,25 +1335,16 @@ function InstallsPageContent() {
       }
       
       // Get unique devices from filtered installs
-      const deviceLastSeen = new Map<string, string>()
+      const latestBySerial = new Map<string, InstallRecord>()
       installsToCount.forEach(install => {
-        const existing = deviceLastSeen.get(install.serialNumber)
-        if (!existing || (install.lastSeen && install.lastSeen > existing)) {
-          deviceLastSeen.set(install.serialNumber, install.lastSeen || '')
+        const existing = latestBySerial.get(install.serialNumber)
+        if (!existing || (install.lastSeen && install.lastSeen > (existing.lastSeen || ''))) {
+          latestBySerial.set(install.serialNumber, install)
         }
       })
       
-      deviceLastSeen.forEach((lastSeen) => {
-        if (!lastSeen) {
-          counts.missing++
-          return
-        }
-        const lastSeenDate = new Date(lastSeen)
-        const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-        
-        if (hoursSinceLastSeen <= 24) counts.active++
-        else if (hoursSinceLastSeen <= 168) counts.stale++
-        else counts.missing++
+      latestBySerial.forEach((install) => {
+        counts[deviceStatusOf(install)]++
       })
       return counts
     }
@@ -1289,18 +1390,12 @@ function InstallsPageContent() {
       }
       
       relevantDevices.forEach((device: any) => {
-        const status = calculateDeviceStatus(device.lastSeen)
-        if (status === 'active') counts.active++
-        else if (status === 'stale') counts.stale++
-        else counts.missing++
+        counts[deviceStatusOf(device)]++
       })
     } else {
       // Default: count all devices
       platformFilteredDevices.forEach((device: any) => {
-        const status = calculateDeviceStatus(device.lastSeen)
-        if (status === 'active') counts.active++
-        else if (status === 'stale') counts.stale++
-        else counts.missing++
+        counts[deviceStatusOf(device)]++
       })
     }
     return counts
@@ -1316,19 +1411,11 @@ function InstallsPageContent() {
     if (isConfigReport && configReportData.length > 0) {
       // Apply all filters EXCEPT installStatusFilter to get the base data
       let dataToCount = [...configReportData]
-      const now = new Date()
       
       // Apply device status filter
       if (deviceStatusFilter !== 'all') {
         dataToCount = dataToCount.filter(device => {
-          if (!device.lastSeen) return deviceStatusFilter === 'missing'
-          const lastSeenDate = new Date(device.lastSeen)
-          const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-          
-          if (deviceStatusFilter === 'active') return hoursSinceLastSeen <= 24
-          if (deviceStatusFilter === 'stale') return hoursSinceLastSeen > 24 && hoursSinceLastSeen <= 168
-          if (deviceStatusFilter === 'missing') return hoursSinceLastSeen > 168
-          return true
+          return deviceStatusOf(device) === deviceStatusFilter
         })
       }
       
@@ -1401,19 +1488,11 @@ function InstallsPageContent() {
     } else if (installs.length > 0) {
       // Apply all filters EXCEPT installStatusFilter
       let installsToCount = [...installs]
-      const now = new Date()
       
       // Apply device status filter
       if (deviceStatusFilter !== 'all') {
         installsToCount = installsToCount.filter(install => {
-          if (!install.lastSeen) return deviceStatusFilter === 'missing'
-          const lastSeenDate = new Date(install.lastSeen)
-          const hoursSinceLastSeen = (now.getTime() - lastSeenDate.getTime()) / (1000 * 60 * 60)
-          
-          if (deviceStatusFilter === 'active') return hoursSinceLastSeen <= 24
-          if (deviceStatusFilter === 'stale') return hoursSinceLastSeen > 24 && hoursSinceLastSeen <= 168
-          if (deviceStatusFilter === 'missing') return hoursSinceLastSeen > 168
-          return true
+          return deviceStatusOf(install) === deviceStatusFilter
         })
       }
       
@@ -1547,12 +1626,13 @@ function InstallsPageContent() {
     else if (itemsStatusFilter === 'warnings') filtered = devicesWithWarnings
     else if (itemsStatusFilter === 'pending') filtered = devicesWithPending
     else if (itemsStatusFilter === 'success') filtered = devicesWithSuccess
+
+    if (staleSerials) filtered = filtered.filter((device: any) => staleSerials.has(device.serialNumber))
     
     // Filter by device status (active/stale/missing)
     if (deviceStatusFilter !== 'all') {
       filtered = filtered.filter((device: any) => {
-        const status = calculateDeviceStatus(device.lastSeen)
-        return status === deviceStatusFilter
+        return deviceStatusOf(device) === deviceStatusFilter
       })
     }
     
@@ -1638,7 +1718,7 @@ function InstallsPageContent() {
     }
     
     return filtered
-  }, [itemsStatusFilter, deviceStatusFilter, platformFilteredDevices, devicesWithErrors, devicesWithWarnings, devicesWithPending, devicesWithSuccess, searchQuery, selectedInstalls, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms])
+  }, [itemsStatusFilter, staleSerials, deviceStatusFilter, platformFilteredDevices, devicesWithErrors, devicesWithWarnings, devicesWithPending, devicesWithSuccess, searchQuery, selectedInstalls, selectedUsages, selectedCatalogs, selectedFleets, selectedAreas, selectedPlatforms, selectedRooms])
 
   // Distinct error/warning messages across the drill-down's devices, for the
   // "By message" grouping. Pending items carry no message, so the grouping is
@@ -1647,6 +1727,39 @@ function InstallsPageContent() {
     if (itemsStatusFilter === 'all') return []
     return aggregateStatusMessages(statusFilteredDevices, itemsStatusFilter, { itemNameFilter: searchQuery })
   }, [statusFilteredDevices, itemsStatusFilter, searchQuery])
+
+  // The by-device status table, ordered by the chosen column. The packages
+  // column sorts on how many of the device's items match the current status
+  // (and search), which is what the column shows.
+  const sortedStatusDevices = useMemo(() => {
+    const searchLower = searchQuery.toLowerCase()
+    const packageCount = (device: any) =>
+      getDeviceInstallItems(device)
+        .filter((item: any) => matchesItemStatus(item, itemsStatusFilter))
+        .filter((item: any) => !searchLower || (item.itemName || item.name || '').toLowerCase().includes(searchLower))
+        .length
+    const deviceName = (device: any) => (device.modules?.inventory?.deviceName || device.serialNumber || '').toLowerCase()
+    const manifest = (device: any) => (
+      device.modules?.installs?.cimian?.config?.ClientIdentifier ||
+      device.modules?.installs?.munki?.manifest ||
+      device.modules?.installs?.munki?.clientIdentifier ||
+      ''
+    ).toLowerCase()
+    const lastSeen = (device: any) => {
+      const t = device.lastSeen ? new Date(device.lastSeen).getTime() : NaN
+      return Number.isNaN(t) ? -Infinity : t
+    }
+    const dir = deviceTableSort.direction === 'asc' ? 1 : -1
+    const compare = (a: any, b: any): number => {
+      switch (deviceTableSort.column) {
+        case 'packages': return (packageCount(a) - packageCount(b)) * dir
+        case 'manifest': return manifest(a).localeCompare(manifest(b)) * dir
+        case 'lastSeen': return (lastSeen(a) - lastSeen(b)) * dir
+        default: return deviceName(a).localeCompare(deviceName(b)) * dir
+      }
+    }
+    return [...statusFilteredDevices].sort((a, b) => compare(a, b) || deviceName(a).localeCompare(deviceName(b)))
+  }, [statusFilteredDevices, itemsStatusFilter, searchQuery, deviceTableSort])
 
   const showMessageView = statusView === 'messages' && itemsStatusFilter !== 'all'
 
@@ -1819,7 +1932,7 @@ function InstallsPageContent() {
   return (
     <div className="h-[calc(100vh-4rem)] bg-gray-50 dark:bg-black flex flex-col overflow-hidden">
       {/* Main Content */}
-      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 pt-2 sm:pt-4 flex flex-col min-h-0">
+      <div className="flex-1 page-container px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 pt-2 sm:pt-4 flex flex-col min-h-0">
         <div className="flex-1 bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col min-h-0 overflow-hidden">
           
 
@@ -1860,42 +1973,24 @@ function InstallsPageContent() {
                         : 'Filtered install records across selected devices and criteria'
                   }
                 </p>
+                <RefreshErrorBanner
+                  error={refreshError}
+                  updatedAt={cachedAt(INSTALLS_FILTERS_URL)}
+                  retrying={retrying}
+                  onRetry={() => { setRetrying(true); fetchFilterOptions() }}
+                  className="mt-2 w-fit"
+                />
               </div>
               
-              {/* Loading Progress - Inline with title */}
+              {/* Loading Progress - Inline with title (the shared report loading bar) */}
               {filtersLoading && (
-                <div className="flex-1 min-w-0 ml-6 hidden sm:block">
-                  <div className="flex items-center gap-3">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between mb-1">
-                        <p className="text-xs font-medium text-gray-600 dark:text-gray-400 truncate">
-                          {loadingMessage || 'Loading managed installs data...'}
-                        </p>
-                        {loadingProgress.total > 0 && (
-                          <p className="text-xs text-gray-500 dark:text-gray-500 ml-2 flex-shrink-0">
-                            {loadingProgress.current}/{loadingProgress.total}
-                          </p>
-                        )}
-                      </div>
-                      <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-2 overflow-hidden">
-                        <div 
-                          className="bg-emerald-600 h-2 rounded-full transition-all duration-300 ease-out"
-                          style={{ 
-                            width: loadingProgress.total > 0
-                              ? `${(loadingProgress.current / loadingProgress.total) * 100}%`
-                              : '0%'
-                          }}
-                        ></div>
-                      </div>
-                    </div>
-                    <span className="text-xs text-gray-500 dark:text-gray-400 flex-shrink-0">
-                      {loadingProgress.total > 0 
-                        ? `${Math.round((loadingProgress.current / loadingProgress.total) * 100)}%`
-                        : ''
-                      }
-                    </span>
-                  </div>
-                </div>
+                <LoadingProgress
+                  className="flex-1 ml-6 hidden sm:block"
+                  message={loadingMessage || 'Loading managed installs data...'}
+                  current={loadingProgress.current}
+                  total={loadingProgress.total}
+                  onRetry={() => { void fetchFilterOptions() }}
+                />
               )}
             </div>
 
@@ -1951,8 +2046,7 @@ function InstallsPageContent() {
 
               {/* Export CSV Button - Only show after report is generated, hide during loading */}
               {!loading && !filtersLoading && (filteredInstalls.length > 0 || (isConfigReport && configReportData.length > 0)) && (
-                <button
-                  onClick={() => {
+                <ExportCsvButton onClick={() => {
                     if (isConfigReport) {
                       // Export config report CSV with new columns
                       const csvContent = [
@@ -1972,7 +2066,7 @@ function InstallsPageContent() {
                           device.warningCount,
                           device.removedCount,
                           device.lastSeen
-                        ].map(field => `\"${String(field).replace(/\"/g, '\"\"')}\"`).join(','))
+                        ].map(csvCell).join(','))
                       ].join('\\n')
                       
                       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
@@ -1996,7 +2090,7 @@ function InstallsPageContent() {
                           install.fleet || '',
                           install.platform || '',
                           install.lastSeen
-                        ].map(field => `\"${String(field).replace(/\"/g, '\"\"')}\"`).join(','))
+                        ].map(csvCell).join(','))
                       ].join('\\n')
                       
                       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
@@ -2005,14 +2099,7 @@ function InstallsPageContent() {
                       link.download = `installs-report-${new Date().toISOString().split('T')[0]}.csv`
                       link.click()
                     }
-                  }}
-                  className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm rounded-lg transition-colors whitespace-nowrap font-medium"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  Export CSV
-                </button>
+                  }} />
               )}
 
               {/* Search Input - Show when in Generate Report mode to filter items */}
@@ -2089,6 +2176,7 @@ function InstallsPageContent() {
 
             {/* Skeleton Loading State - Shows full page structure while loading */}
             {filtersLoading && (
+              <SkeletonTimeout onRetry={() => { void fetchFilterOptions() }}>
               <div className="animate-pulse">
                 {/* Skeleton Widgets Accordion Header */}
                 <div className="border-b border-gray-200 dark:border-gray-700">
@@ -2384,6 +2472,7 @@ function InstallsPageContent() {
                   </table>
                 </div>
               </div>
+              </SkeletonTimeout>
             )}
 
             {/* Widgets Accordion - Collapsible section for Items with Errors/Warnings/Pending and Config Widgets */}
@@ -2437,19 +2526,13 @@ function InstallsPageContent() {
                   <div 
                     className="flex items-center justify-between mb-4 cursor-pointer hover:opacity-80 transition-opacity"
                     onClick={() => {
-                      if (itemsStatusFilter === 'errors' && !searchQuery) {
-                        selectStatusFilter('all')
-                        setFiltersExpanded(false)
-                        setWidgetsExpanded(true)
-                      } else {
-                        setSearchQuery('')
-                        selectStatusFilter('errors')
-                        setFiltersExpanded(true)
-                      }
+                      setSearchQuery('')
+                      selectStatusFilter('errors')
+                      setFiltersExpanded(true)
                     }}
                     title="Click to show all devices with errors"
                   >
-                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap ${itemsStatusFilter === 'errors' && !searchQuery ? 'text-red-700 dark:text-red-300' : 'text-gray-900 dark:text-white'}`}>
+                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap text-gray-900 dark:text-white`}>
                       <svg className="w-5 h-5 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
@@ -2506,27 +2589,16 @@ function InstallsPageContent() {
                         </thead>
                         <tbody className="divide-y divide-gray-200 dark:divide-gray-600">
                           {itemsWithErrors.map((item) => {
-                              const isSelected = searchQuery === item.name && itemsStatusFilter === 'errors'
                               return (
                               <tr 
                                 key={item.name} 
-                                className={`cursor-pointer transition-colors ${
-                                  isSelected 
-                                    ? 'bg-red-100 dark:bg-red-900/40 hover:bg-red-200 dark:hover:bg-red-900/60' 
-                                    : 'hover:bg-gray-100 dark:hover:bg-gray-600'
-                                }`}
+                                className="cursor-pointer transition-colors hover:bg-gray-100 dark:hover:bg-gray-600"
                                 onClick={() => {
-                                  if (isSelected) {
-                                    setSearchQuery('')
-                                    selectStatusFilter('all')
-                                    setWidgetsExpanded(true)
-                                  } else {
-                                    setSearchQuery(item.name)
-                                    selectStatusFilter('errors')
-                                  }
+                                  setSearchQuery(item.name)
+                                  selectStatusFilter('errors')
                                 }}
                               >
-                                <td className={`px-4 py-2 text-sm break-words ${isSelected ? 'text-red-700 dark:text-red-300 font-semibold' : 'text-gray-900 dark:text-white'}`} title={item.name}>
+                                <td className="px-4 py-2 text-sm break-words text-gray-900 dark:text-white" title={item.name}>
                                   {item.name}
                                 </td>
                                 <td className="px-4 py-2 text-sm text-right font-semibold text-red-600 dark:text-red-400">
@@ -2553,19 +2625,13 @@ function InstallsPageContent() {
                   <div 
                     className="flex items-center justify-between mb-4 cursor-pointer hover:opacity-80 transition-opacity"
                     onClick={() => {
-                      if (itemsStatusFilter === 'warnings' && !searchQuery) {
-                        selectStatusFilter('all')
-                        setFiltersExpanded(false)
-                        setWidgetsExpanded(true)
-                      } else {
-                        setSearchQuery('')
-                        selectStatusFilter('warnings')
-                        setFiltersExpanded(true)
-                      }
+                      setSearchQuery('')
+                      selectStatusFilter('warnings')
+                      setFiltersExpanded(true)
                     }}
                     title="Click to show all devices with warnings"
                   >
-                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap ${itemsStatusFilter === 'warnings' && !searchQuery ? 'text-amber-700 dark:text-amber-300' : 'text-gray-900 dark:text-white'}`}>
+                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap text-gray-900 dark:text-white`}>
                       <svg className="w-5 h-5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                       </svg>
@@ -2622,27 +2688,16 @@ function InstallsPageContent() {
                         </thead>
                         <tbody className="divide-y divide-gray-200 dark:divide-gray-600">
                           {itemsWithWarnings.map((item) => {
-                              const isSelected = searchQuery === item.name && itemsStatusFilter === 'warnings'
                               return (
                               <tr 
                                 key={item.name} 
-                                className={`cursor-pointer transition-colors ${
-                                  isSelected 
-                                    ? 'bg-amber-100 dark:bg-amber-900/40 hover:bg-amber-200 dark:hover:bg-amber-900/60' 
-                                    : 'hover:bg-gray-100 dark:hover:bg-gray-600'
-                                }`}
+                                className="cursor-pointer transition-colors hover:bg-gray-100 dark:hover:bg-gray-600"
                                 onClick={() => {
-                                  if (isSelected) {
-                                    setSearchQuery('')
-                                    selectStatusFilter('all')
-                                    setWidgetsExpanded(true)
-                                  } else {
-                                    setSearchQuery(item.name)
-                                    selectStatusFilter('warnings')
-                                  }
+                                  setSearchQuery(item.name)
+                                  selectStatusFilter('warnings')
                                 }}
                               >
-                                <td className={`px-4 py-2 text-sm break-words ${isSelected ? 'text-amber-700 dark:text-amber-300 font-semibold' : 'text-gray-900 dark:text-white'}`} title={item.name}>
+                                <td className="px-4 py-2 text-sm break-words text-gray-900 dark:text-white" title={item.name}>
                                   {item.name}
                                 </td>
                                 <td className="px-4 py-2 text-sm text-right font-semibold text-amber-600 dark:text-amber-400">
@@ -2669,19 +2724,13 @@ function InstallsPageContent() {
                   <div 
                     className="flex items-center justify-between mb-4 cursor-pointer hover:opacity-80 transition-opacity"
                     onClick={() => {
-                      if (itemsStatusFilter === 'pending' && !searchQuery) {
-                        selectStatusFilter('all')
-                        setFiltersExpanded(false)
-                        setWidgetsExpanded(true)
-                      } else {
-                        setSearchQuery('')
-                        selectStatusFilter('pending')
-                        setFiltersExpanded(true)
-                      }
+                      setSearchQuery('')
+                      selectStatusFilter('pending')
+                      setFiltersExpanded(true)
                     }}
                     title="Click to show all devices with pending updates"
                   >
-                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap ${itemsStatusFilter === 'pending' && !searchQuery ? 'text-cyan-700 dark:text-cyan-300' : 'text-gray-900 dark:text-white'}`}>
+                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap text-gray-900 dark:text-white`}>
                       <svg className="w-5 h-5 text-cyan-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
@@ -2738,27 +2787,16 @@ function InstallsPageContent() {
                         </thead>
                         <tbody className="divide-y divide-gray-200 dark:divide-gray-600">
                           {itemsWithPending.map((item) => {
-                              const isSelected = searchQuery === item.name && itemsStatusFilter === 'pending'
                               return (
                               <tr 
                                 key={item.name} 
-                                className={`cursor-pointer transition-colors ${
-                                  isSelected 
-                                    ? 'bg-cyan-100 dark:bg-cyan-900/40 hover:bg-cyan-200 dark:hover:bg-cyan-900/60' 
-                                    : 'hover:bg-gray-100 dark:hover:bg-gray-600'
-                                }`}
+                                className="cursor-pointer transition-colors hover:bg-gray-100 dark:hover:bg-gray-600"
                                 onClick={() => {
-                                  if (isSelected) {
-                                    setSearchQuery('')
-                                    selectStatusFilter('all')
-                                    setWidgetsExpanded(true)
-                                  } else {
-                                    setSearchQuery(item.name)
-                                    selectStatusFilter('pending')
-                                  }
+                                  setSearchQuery(item.name)
+                                  selectStatusFilter('pending')
                                 }}
                               >
-                                <td className={`px-4 py-2 text-sm break-words ${isSelected ? 'text-cyan-700 dark:text-cyan-300 font-semibold' : 'text-gray-900 dark:text-white'}`} title={item.name}>
+                                <td className="px-4 py-2 text-sm break-words text-gray-900 dark:text-white" title={item.name}>
                                   {item.name}
                                 </td>
                                 <td className="px-4 py-2 text-sm text-right font-semibold text-cyan-600 dark:text-cyan-400">
@@ -2782,19 +2820,13 @@ function InstallsPageContent() {
                   <div 
                     className="flex items-center justify-between mb-4 cursor-pointer hover:opacity-80 transition-opacity"
                     onClick={() => {
-                      if (itemsStatusFilter === 'success' && !searchQuery) {
-                        selectStatusFilter('all')
-                        setFiltersExpanded(false)
-                        setWidgetsExpanded(true)
-                      } else {
-                        setSearchQuery('')
-                        selectStatusFilter('success')
-                        setFiltersExpanded(true)
-                      }
+                      setSearchQuery('')
+                      selectStatusFilter('success')
+                      setFiltersExpanded(true)
                     }}
                     title="Click to show all devices that completed an install in their most recent run"
                   >
-                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap ${itemsStatusFilter === 'success' && !searchQuery ? 'text-green-700 dark:text-green-300' : 'text-gray-900 dark:text-white'}`}>
+                    <h3 className={`text-base font-medium flex items-center gap-2 whitespace-nowrap text-gray-900 dark:text-white`}>
                       <svg className="w-5 h-5 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
@@ -2825,27 +2857,16 @@ function InstallsPageContent() {
                         </thead>
                         <tbody className="divide-y divide-gray-200 dark:divide-gray-600">
                           {itemsWithSuccess.map((item) => {
-                              const isSelected = searchQuery === item.name && itemsStatusFilter === 'success'
                               return (
                               <tr 
                                 key={item.name} 
-                                className={`cursor-pointer transition-colors ${
-                                  isSelected 
-                                    ? 'bg-green-100 dark:bg-green-900/40 hover:bg-green-200 dark:hover:bg-green-900/60' 
-                                    : 'hover:bg-gray-100 dark:hover:bg-gray-600'
-                                }`}
+                                className="cursor-pointer transition-colors hover:bg-gray-100 dark:hover:bg-gray-600"
                                 onClick={() => {
-                                  if (isSelected) {
-                                    setSearchQuery('')
-                                    selectStatusFilter('all')
-                                    setWidgetsExpanded(true)
-                                  } else {
-                                    setSearchQuery(item.name)
-                                    selectStatusFilter('success')
-                                  }
+                                  setSearchQuery(item.name)
+                                  selectStatusFilter('success')
                                 }}
                               >
-                                <td className={`px-4 py-2 text-sm break-words ${isSelected ? 'text-green-700 dark:text-green-300 font-semibold' : 'text-gray-900 dark:text-white'}`} title={item.name}>
+                                <td className="px-4 py-2 text-sm break-words text-gray-900 dark:text-white" title={item.name}>
                                   {item.name}
                                 </td>
                                 <td className="px-4 py-2 text-sm text-right font-semibold text-green-600 dark:text-green-400">
@@ -3576,6 +3597,48 @@ function InstallsPageContent() {
           </div>
           )}
 
+          {/* Deep-link filters (dashboard Install Health card): clearable */}
+          {!filtersLoading && !isGeneratingReport && ((itemFilter && itemsStatusFilter === 'all') || staleOnly || agentFilter) && (
+            <div className="px-6 py-3 bg-yellow-50 dark:bg-yellow-900/20 border-b border-yellow-200 dark:border-yellow-800 flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm text-yellow-800 dark:text-yellow-200">
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
+                </svg>
+                <span className="font-medium">Filters Active</span>
+                {itemFilter && itemsStatusFilter === 'all' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-yellow-100 dark:bg-yellow-900/40 text-yellow-800 dark:text-yellow-200">
+                    Item: {itemFilter} ({itemFilterSerials?.size ?? 0})
+                    <button onClick={() => setItemFilter('')} className="hover:text-yellow-950 dark:hover:text-white" title="Clear item filter" aria-label="Clear item filter">
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                    </button>
+                  </span>
+                )}
+                {agentFilter && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-yellow-100 dark:bg-yellow-900/40 text-yellow-800 dark:text-yellow-200">
+                    Agent: {INSTALL_AGENT_LABELS[agentFilter]} ({platformFilteredDevices.length})
+                    <button onClick={() => setAgentFilter(null)} className="hover:text-yellow-950 dark:hover:text-white" title="Clear agent filter" aria-label="Clear agent filter">
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                    </button>
+                  </span>
+                )}
+                {staleOnly && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-yellow-100 dark:bg-yellow-900/40 text-yellow-800 dark:text-yellow-200">
+                    Install agent silent &gt; {SILENT_AGENT_DAYS} days ({staleSerials?.size ?? 0})
+                    <button onClick={() => setStaleOnly(false)} className="hover:text-yellow-950 dark:hover:text-white" title="Clear silent-agent filter" aria-label="Clear silent-agent filter">
+                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                    </button>
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => { setItemFilter(''); setStaleOnly(false); setAgentFilter(null) }}
+                className="px-3 py-1 text-sm font-medium text-white bg-yellow-600 hover:bg-yellow-700 rounded-lg transition-colors whitespace-nowrap"
+              >
+                Clear Filters
+              </button>
+            </div>
+          )}
+
           {/* Search Input - Below Filters, connected to the table */}
           {!filtersLoading && !isGeneratingReport && (
             <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800">
@@ -3612,6 +3675,7 @@ function InstallsPageContent() {
                       { value: 'active', label: 'Active', count: deviceStatusCounts.active, tone: 'neutral' },
                       { value: 'stale', label: 'Stale', count: deviceStatusCounts.stale, tone: 'neutral' },
                       { value: 'missing', label: 'Missing', count: deviceStatusCounts.missing, tone: 'neutral' },
+                      { value: 'storage', label: 'Storage', count: deviceStatusCounts.storage, tone: 'neutral' },
                     ] as const).map(pill => (
                       <button
                         key={pill.value}
@@ -4174,17 +4238,61 @@ function InstallsPageContent() {
                 <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
                   <thead className="bg-gray-50 dark:bg-gray-800 sticky top-0 z-10">
                     <tr>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                        Device
+                      <th
+                        className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                        aria-sort={deviceTableSort.column === 'device' ? (deviceTableSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+                        onClick={() => toggleDeviceTableSort('device')}
+                      >
+                        <div className="flex items-center gap-1">
+                          Device
+                          {deviceTableSort.column === 'device' && (
+                            <svg className={`w-3 h-3 transition-transform ${deviceTableSort.direction === 'desc' ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
+                            </svg>
+                          )}
+                        </div>
                       </th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                        {statusCopy.packagesColumn}
+                      <th
+                        className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                        aria-sort={deviceTableSort.column === 'packages' ? (deviceTableSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+                        onClick={() => toggleDeviceTableSort('packages')}
+                      >
+                        <div className="flex items-center gap-1">
+                          {statusCopy.packagesColumn}
+                          {deviceTableSort.column === 'packages' && (
+                            <svg className={`w-3 h-3 transition-transform ${deviceTableSort.direction === 'desc' ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
+                            </svg>
+                          )}
+                        </div>
                       </th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                        Manifest / Repo
+                      <th
+                        className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                        aria-sort={deviceTableSort.column === 'manifest' ? (deviceTableSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+                        onClick={() => toggleDeviceTableSort('manifest')}
+                      >
+                        <div className="flex items-center gap-1">
+                          Manifest / Repo
+                          {deviceTableSort.column === 'manifest' && (
+                            <svg className={`w-3 h-3 transition-transform ${deviceTableSort.direction === 'desc' ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
+                            </svg>
+                          )}
+                        </div>
                       </th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                        Last Seen
+                      <th
+                        className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                        aria-sort={deviceTableSort.column === 'lastSeen' ? (deviceTableSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
+                        onClick={() => toggleDeviceTableSort('lastSeen')}
+                      >
+                        <div className="flex items-center gap-1">
+                          Last Seen
+                          {deviceTableSort.column === 'lastSeen' && (
+                            <svg className={`w-3 h-3 transition-transform ${deviceTableSort.direction === 'desc' ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
+                            </svg>
+                          )}
+                        </div>
                       </th>
                       <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
                         Actions
@@ -4192,7 +4300,7 @@ function InstallsPageContent() {
                     </tr>
                   </thead>
                   <tbody className="bg-white dark:bg-gray-900 divide-y divide-gray-200 dark:divide-gray-700">
-                    {statusFilteredDevices.map((device: any) => {
+                    {sortedStatusDevices.map((device: any) => {
                       // First filter by status type
                       const statusFilteredItems = getDeviceInstallItems(device)
                         .filter((item: any) => matchesItemStatus(item, itemsStatusFilter))
@@ -4349,14 +4457,7 @@ function statusPillClass(tone: keyof typeof STATUS_PILL_TONES, active: boolean):
 
 export default function InstallsPage() {
   return (
-    <Suspense fallback={
-      <div className="min-h-screen bg-gray-50 dark:bg-gray-900 flex items-center justify-center">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600 mx-auto mb-4"></div>
-          <p className="text-gray-600 dark:text-gray-400">Loading installs...</p>
-        </div>
-      </div>
-    }>
+    <Suspense fallback={<PageFrameSkeleton />}>
       <InstallsPageContent />
     </Suspense>
   )

@@ -2,9 +2,16 @@
 
 export const dynamic = 'force-dynamic'
 
-import { useEffect, useState, Suspense } from "react"
+import { ExportCsvButton } from "@/src/components/ui/ExportCsvButton"
+import { useEffect, useRef, useState, Suspense } from "react"
 import Link from "next/link"
-import { useSearchParams } from "next/navigation"
+import { useSearchParams, useRouter, usePathname } from "next/navigation"
+import {
+  archFamily, isLowMemory, isLowStorageBucket, paramList,
+  storageFreeBucket, storageCapacityBucket,
+  STORAGE_FREE_KEYS, STORAGE_FREE_LABELS, STORAGE_CAPACITY_KEYS, STORAGE_CAPACITY_LABELS,
+  type StorageFreeKey, type StorageCapacityKey,
+} from "@/src/lib/dashboard/reportRules"
 import { HardwarePageSkeleton } from "@/src/components/skeleton/HardwarePageSkeleton"
 import { usePlatformFilterSafe, normalizePlatform, getDevicePlatformLabel } from "@/src/providers/PlatformFilterProvider"
 import { Copy } from "lucide-react"
@@ -12,7 +19,7 @@ import { CollapsibleSection } from "@/src/components/ui/CollapsibleSection"
 import { useScrollCollapse } from "@/src/hooks/useScrollCollapse"
 import { useDeviceData } from "@/src/hooks/useDeviceData"
 import DeviceFilters, { FilterOptions } from "@/src/components/shared/DeviceFilters"
-import { calculateDeviceStatus } from "@/src/lib/data-processing"
+import { calculateDeviceStatus, type InventoryState } from "@/src/lib/data-processing"
 import { 
   ArchitectureDonutChart, 
   MemoryBreakdownChart, 
@@ -24,6 +31,13 @@ import {
   DeviceTypeDonutChart 
 } from "@/src/lib/modules/graphs"
 import { FitText } from "@/src/components/ui/FitText"
+import { cachedAt, peekCached, rememberCached, trackedFetch } from "@/src/lib/data-cache"
+import { RefreshErrorBanner } from "@/src/components/ui/RefreshErrorBanner"
+import { SkeletonTimeout } from "@/src/components/ui/SkeletonTimeout"
+import { PageFrameSkeleton } from "@/src/components/ui/PageFrameSkeleton"
+import { csvCell } from "@/src/lib/csv"
+
+const HARDWARE_URL = '/api/v1/hardware'
 
 interface HardwareRecord {
   id: string
@@ -31,8 +45,11 @@ interface HardwareRecord {
   deviceName: string
   serialNumber: string
   lastSeen: string
+  inventoryState?: InventoryState | null
   collectedAt: string
   processor: string | object | any
+  // The Windows payload spells the same field cpu, and both are read below.
+  cpu?: string | object | any
   processorSpeed?: string
   processorCores?: number
   memory: string | number | object | any
@@ -55,11 +72,24 @@ interface HardwareRecord {
 }
 
 function HardwarePageContent() {
-  const [hardware, setHardware] = useState<HardwareRecord[]>([])
-  const [loading, setLoading] = useState(true)
+  const [hardware, setHardware] = useState<HardwareRecord[]>(() => peekCached<HardwareRecord[]>(HARDWARE_URL) ?? [])
+  const [loading, setLoading] = useState(() => peekCached(HARDWARE_URL) === undefined)
+  // A failed background refresh keeps the cached rows and shows the banner.
+  const [refreshError, setRefreshError] = useState<string | null>(null)
+  const [retrying, setRetrying] = useState(false)
+  const [reloadKey, setReloadKey] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [processorFilter, setProcessorFilter] = useState<string>('all')
+  // Dashboard deep-link filters (?arch=, ?storage=low|lt5|5-10|10-20|20+,
+  // ?capacity=le256|512|1t|2t+, ?memory=le8). They use
+  // the dashboard's own rules, so they sit beside the charts' buckets rather
+  // than in them, and show as removable pills under the search row.
+  const [selectedArchFamilies, setSelectedArchFamilies] = useState<string[]>([])
+  const [lowStorageOnly, setLowStorageOnly] = useState(false)
+  const [storageFreeKeys, setStorageFreeKeys] = useState<StorageFreeKey[]>([])
+  const [capacityKeys, setCapacityKeys] = useState<StorageCapacityKey[]>([])
+  const [lowMemoryOnly, setLowMemoryOnly] = useState(false)
   const { platformFilter: globalPlatformFilter, isPlatformVisible } = usePlatformFilterSafe()
   
   // Accordion states
@@ -103,7 +133,7 @@ function HardwarePageContent() {
   // Filter options computed from inventory data
   const filterOptions: FilterOptions = {
     statuses: Array.from(new Set(
-      hardware.map(h => calculateDeviceStatus((h as any).lastSeen || (h as any).collectedAt))
+      hardware.map(h => calculateDeviceStatus((h as any).lastSeen || (h as any).collectedAt, {}, false, (h as any).inventoryState))
     )).sort(),
     usages: Array.from(new Set(
       allDevices.map((d: any) => d.modules?.inventory?.usage).filter(Boolean)
@@ -205,7 +235,10 @@ function HardwarePageContent() {
     selectedArchitectures.length + selectedDeviceTypes.length + selectedProcessors.length +
     selectedGraphics.length + selectedPlatforms.length + selectedChipConfigs.length + selectedStatuses.length +
     selectedUsages.length + selectedCatalogs.length + selectedLocations.length +
-    selectedAreas.length + selectedFleets.length
+    selectedAreas.length + selectedFleets.length +
+    selectedArchFamilies.length + (lowStorageOnly ? 1 : 0) + (lowMemoryOnly ? 1 : 0) +
+    storageFreeKeys.length + capacityKeys.length +
+    (processorFilter !== 'all' ? 1 : 0)
 
   const clearAllFilters = () => {
     setSelectedModels([])
@@ -223,26 +256,78 @@ function HardwarePageContent() {
     setSelectedLocations([])
     setSelectedAreas([])
     setSelectedFleets([])
+    setSelectedArchFamilies([])
+    setLowStorageOnly(false)
+    setStorageFreeKeys([])
+    setCapacityKeys([])
+    setLowMemoryOnly(false)
+    setProcessorFilter('all')
     setSearchQuery('')
   }
   
   const searchParams = useSearchParams()
+  const router = useRouter()
+  const pathname = usePathname()
+  const lastWrittenQuery = useRef<string | null>(null)
+  const urlHydrated = useRef(false)
+  const skipNextUrlWrite = useRef(false)
 
+  // URL → state: on mount and when the URL changes from outside (a dashboard
+  // deep link, Back). The page's own writes are recognised and skipped.
   useEffect(() => {
-    const urlSearch = searchParams.get('search')
-    if (urlSearch) setSearchQuery(urlSearch)
-    const urlProcessor = searchParams.get('processor')
-    if (urlProcessor) setProcessorFilter(urlProcessor)
+    if (urlHydrated.current && searchParams.toString() === lastWrittenQuery.current) return
+    setSearchQuery(searchParams.get('search') || '')
+    setProcessorFilter(searchParams.get('processor') || 'all')
+    setSelectedArchFamilies(paramList(searchParams.get('arch')))
+    // storage= takes `low` (the card's under-10% total) and the free-space
+    // bucket keys, comma-separated; capacity= the capacity bucket keys
+    const storageValues = paramList(searchParams.get('storage')).map(v => v.toLowerCase())
+    setLowStorageOnly(storageValues.includes('low'))
+    setStorageFreeKeys(STORAGE_FREE_KEYS.filter(k => storageValues.includes(k)))
+    const capacityValues = paramList(searchParams.get('capacity')).map(v => v.toLowerCase())
+    setCapacityKeys(STORAGE_CAPACITY_KEYS.filter(k => capacityValues.includes(k)))
+    setLowMemoryOnly(searchParams.get('memory') === 'le8')
+    // type=laptop|desktop is the Device Type chart's own selection
+    const typeLabels: Record<string, string> = { laptop: 'Laptop', desktop: 'Desktop' }
+    setSelectedDeviceTypes(
+      paramList(searchParams.get('type')).map(t => typeLabels[t.toLowerCase()]).filter(Boolean)
+    )
+    urlHydrated.current = true
+    skipNextUrlWrite.current = true
   }, [searchParams])
+
+  // State → URL: defaults omitted, other parameters (platform, from) kept,
+  // replace rather than push so filter changes stay out of history.
+  useEffect(() => {
+    if (!urlHydrated.current) return
+    if (skipNextUrlWrite.current) { skipNextUrlWrite.current = false; return }
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams(window.location.search)
+      const put = (key: string, value: string | null) => (value ? params.set(key, value) : params.delete(key))
+      put('search', searchQuery.trim())
+      put('processor', processorFilter !== 'all' ? processorFilter : null)
+      put('arch', selectedArchFamilies.join(','))
+      put('storage', [...(lowStorageOnly ? ['low'] : []), ...storageFreeKeys].join(',') || null)
+      put('capacity', capacityKeys.join(',') || null)
+      put('memory', lowMemoryOnly ? 'le8' : null)
+      put('type', selectedDeviceTypes.map(t => t.toLowerCase()).join(','))
+      const next = params.toString().replace(/%2C/gi, ',')
+      if (next === window.location.search.replace(/^\?/, '')) return
+      lastWrittenQuery.current = next
+      router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false })
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [searchQuery, processorFilter, selectedArchFamilies, lowStorageOnly, storageFreeKeys, capacityKeys,
+      lowMemoryOnly, selectedDeviceTypes, pathname, router])
 
   useEffect(() => {
     const fetchData = async () => {
       try {
-        const hardwareResponse = await fetch('/api/v1/hardware', {
+        const hardwareResponse = await trackedFetch(HARDWARE_URL, {
           cache: 'no-store',
           credentials: 'include',
           headers: { 'Cache-Control': 'no-cache' }
-        })
+        }, { background: peekCached(HARDWARE_URL) !== undefined })
         
         if (!hardwareResponse.ok) {
           throw new Error(`Hardware API request failed: ${hardwareResponse.status}`)
@@ -254,15 +339,9 @@ function HardwarePageContent() {
           // Process hardware data to include inventory and status
           const processedData = hardwareData.map((h: any) => {
             const inventory = h.inventory || {}
-            // Calculate device status from lastSeen
-            const now = new Date()
-            const lastSeen = h.lastSeen ? new Date(h.lastSeen) : null
-            let status = 'missing'
-            if (lastSeen) {
-              const hoursSince = (now.getTime() - lastSeen.getTime()) / (1000 * 60 * 60)
-              if (hoursSince < 2) status = 'active'
-              else if (hoursSince < 48) status = 'stale'
-            }
+            // Same thresholds as every other page: active under 24h, stale
+            // under 7 days, missing after that, and Storage for a stored device.
+            const status = calculateDeviceStatus(h.lastSeen || h.collectedAt, {}, false, h.inventoryState)
             
             return {
               ...h,
@@ -271,21 +350,28 @@ function HardwarePageContent() {
             }
           })
           
-          setHardware(processedData)
+          setHardware(rememberCached(HARDWARE_URL, processedData))
+          setRefreshError(null)
           setError(null)
         } else {
           throw new Error('Invalid hardware API response format')
         }
       } catch (error) {
         console.error('Failed to fetch data:', error)
-        setError(error instanceof Error ? error.message : 'Unknown error')
-        setHardware([])
+        // Keep the last rows on screen when a background refresh fails.
+        if (peekCached(HARDWARE_URL) === undefined) {
+          setError(error instanceof Error ? error.message : 'Unknown error')
+          setHardware([])
+        } else {
+          setRefreshError(error instanceof Error ? error.message : String(error))
+        }
       } finally {
         setLoading(false)
+        setRetrying(false)
       }
     }
     fetchData()
-  }, [])
+  }, [reloadKey])
 
   const processedHardware = hardware.map(hardwareRecord => {
     let architecture = 'Unknown'
@@ -316,11 +402,11 @@ function HardwarePageContent() {
       }
     }
     
-    let memory = hardwareRecord.memory
+    const memory = hardwareRecord.memory
 
-    let graphics = hardwareRecord.graphics || hardwareRecord.gpu
+    const graphics = hardwareRecord.graphics || hardwareRecord.gpu
 
-    let processor = hardwareRecord.processor || hardwareRecord.cpu
+    const processor = hardwareRecord.processor || hardwareRecord.cpu
     let processorCores = hardwareRecord.processorCores
     let processorSpeed = hardwareRecord.processorSpeed
 
@@ -357,7 +443,16 @@ function HardwarePageContent() {
       performanceCores,
       efficiencyCores,
       graphicsCores,
-      graphicsMetalSupport
+      graphicsMetalSupport,
+      // Dashboard rules, read from the record as the API sent it (before the
+      // architecture normalisation above), the same object the card counts.
+      archFamily: archFamily(hardwareRecord),
+      // Measured exactly as the API's storage SQL does, so storage=low is
+      // lt5 + 5-10 and matches the card's Low storage count.
+      lowStorage: isLowStorageBucket(hardwareRecord),
+      storageFreeBucket: storageFreeBucket(hardwareRecord),
+      storageCapacityBucket: storageCapacityBucket(hardwareRecord),
+      lowMemory: isLowMemory(hardwareRecord),
     }
   })
 
@@ -621,7 +716,7 @@ function HardwarePageContent() {
   // Status comes from the shared helper so every report agrees on the same
   // thresholds and the same lowercase values
   const getDeviceStatus = (device: any): string =>
-    calculateDeviceStatus(device.lastSeen || device.collectedAt)
+    calculateDeviceStatus(device.lastSeen || device.collectedAt, {}, false, device.inventoryState)
 
   // Helper to get inventory data
   const getInventory = (device: any) => {
@@ -667,6 +762,13 @@ function HardwarePageContent() {
     if (selectedProcessors.length > 0 && !selectedProcessors.includes(getProcessorName(h))) return false
     if (selectedGraphics.length > 0 && !selectedGraphics.includes(getGraphicsName(h))) return false
     if (selectedChipConfigs.length > 0 && !selectedChipConfigs.includes(getChipSku(h))) return false
+
+    // Dashboard deep-link filters
+    if (selectedArchFamilies.length > 0 && !selectedArchFamilies.some(a => a.toLowerCase() === h.archFamily.toLowerCase())) return false
+    if (lowStorageOnly && !h.lowStorage) return false
+    if (storageFreeKeys.length > 0 && !(h.storageFreeBucket && storageFreeKeys.includes(h.storageFreeBucket))) return false
+    if (capacityKeys.length > 0 && !(h.storageCapacityBucket && capacityKeys.includes(h.storageCapacityBucket))) return false
+    if (lowMemoryOnly && !h.lowMemory) return false
 
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase()
@@ -735,42 +837,76 @@ function HardwarePageContent() {
     return typeof memory === 'string' ? memory.replace('.0 GB', ' GB') : 'Unknown'
   }
 
+  // Drive sizes in decimal units, the way the drive's label and the vendor state them,
+  // so a 500 GB system disk reads as 500 GB rather than being rounded into a size bucket
+  const formatDriveSize = (bytes: number) => {
+    const gb = bytes / 1e9
+    if (gb >= 1000) return `${parseFloat((gb / 1000).toFixed(1))} TB`
+    return `${Math.round(gb)} GB`
+  }
+
+  // Every drive the device reported, internal first, each with its own size and free space.
+  // A sum would hide a small system disk behind a large secondary drive.
+  const listDrives = (storage: any) => {
+    if (!Array.isArray(storage)) return []
+    return storage
+      .map(drive => {
+        const size = drive.capacity ?? drive.size
+        const free = drive.freeSpace ?? drive.free ?? drive.available
+        return {
+          size: typeof size === 'number' && size > 0 ? formatDriveSize(size) : null,
+          free: typeof free === 'number' && free > 0 ? formatDriveSize(free) : null,
+          external: drive.isInternal === false,
+          letters: Array.isArray(drive.volumeLetters) ? drive.volumeLetters.map((l: string) => `${l}:`) : []
+        }
+      })
+      .filter(drive => drive.size)
+      .sort((a, b) => Number(a.external) - Number(b.external) || Number(b.letters.includes('C:')) - Number(a.letters.includes('C:')))
+  }
+
   const formatStorage = (storage: any) => {
-    if (!storage) return { total: 'No drives', free: null }
-    if (typeof storage === 'string') return { total: storage, free: null }
-    if (!Array.isArray(storage)) {
-      if (typeof storage === 'number') return { total: storage >= 1000000000000 ? `${(storage / 1099511627776).toFixed(1)} TB` : `${Math.round(storage / 1073741824)} GB`, free: null }
-      return { total: 'Unknown', free: null }
-    }
-    if (storage.length === 0) return { total: 'No drives', free: null }
-    const totalSize = storage.reduce((sum, drive) => sum + (typeof (drive.size || drive.capacity) === 'number' ? (drive.size || drive.capacity) : 0), 0)
-    const totalFree = storage.reduce((sum, drive) => sum + (typeof (drive.free || drive.available) === 'number' ? (drive.free || drive.available) : 0), 0)
-    if (totalSize > 0) {
-      const totalGB = totalSize / 1073741824
-      const formatSize = (gb: number) => {
-        if (gb >= 3500) return '4 TB'
-        if (gb >= 1700) return '2 TB'
-        if (gb >= 900) return '1 TB'
-        if (gb >= 450) return '512 GB'
-        return `${Math.round(gb)} GB`
-      }
-      const totalFormatted = formatSize(totalGB)
-      const freeGB = totalFree / 1073741824
-      const freeFormatted = totalFree > 0 ? (freeGB >= 900 ? `${(freeGB / 1024).toFixed(1)} TB` : `${Math.round(freeGB)} GB`) : null
-      return { total: totalFormatted, free: freeFormatted }
-    }
-    return { total: `${storage.length} drives`, free: null }
+    if (!storage) return 'No drives'
+    if (typeof storage === 'string') return storage
+    if (typeof storage === 'number') return formatDriveSize(storage)
+    if (!Array.isArray(storage)) return 'Unknown'
+    const drives = listDrives(storage)
+    if (drives.length === 0) return storage.length === 0 ? 'No drives' : `${storage.length} drives`
+    return drives.map(d => `${d.size}${d.letters.length ? ` ${d.letters.join(' ')}` : ''}${d.external ? ' external' : ''}${d.free ? ` (${d.free} free)` : ''}`).join('; ')
   }
 
   const copyToClipboard = async (text: string) => {
     try { await navigator.clipboard.writeText(text) } catch { /* fallback */ }
   }
 
-  if (loading) return <HardwarePageSkeleton />
+  // Removable pills for the active filters that have no chart selection showing them
+  const deepLinkPills: { key: string; label: string; clear: () => void }[] = [
+    ...selectedArchFamilies.map(a => ({
+      key: `arch-${a}`,
+      label: a,
+      clear: () => setSelectedArchFamilies(prev => prev.filter(x => x !== a)),
+    })),
+    ...(lowStorageOnly ? [{ key: 'storage', label: 'Low storage (under 10% free)', clear: () => setLowStorageOnly(false) }] : []),
+    ...storageFreeKeys.map(k => ({
+      key: `storage-${k}`,
+      label: STORAGE_FREE_LABELS[k],
+      clear: () => setStorageFreeKeys(prev => prev.filter(x => x !== k)),
+    })),
+    ...capacityKeys.map(k => ({
+      key: `capacity-${k}`,
+      label: `Capacity: ${STORAGE_CAPACITY_LABELS[k]}`,
+      clear: () => setCapacityKeys(prev => prev.filter(x => x !== k)),
+    })),
+    ...(lowMemoryOnly ? [{ key: 'memory', label: '8 GB memory or less', clear: () => setLowMemoryOnly(false) }] : []),
+    ...(processorFilter !== 'all'
+      ? [{ key: 'processor', label: `Processor: ${processorFilter}`, clear: () => setProcessorFilter('all') }]
+      : []),
+  ]
+
+  if (loading) return <SkeletonTimeout page><HardwarePageSkeleton /></SkeletonTimeout>
 
   return (
     <div className="h-[calc(100vh-4rem)] bg-gray-50 dark:bg-black flex flex-col overflow-hidden">
-      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-8 pb-0 flex flex-col min-h-0">
+      <div className="flex-1 page-container px-4 sm:px-6 lg:px-8 pt-8 pb-0 flex flex-col min-h-0">
         <div className="flex-1 bg-white dark:bg-gray-800 rounded-t-xl shadow-sm border border-gray-200 dark:border-gray-700 border-b-0 flex flex-col min-h-0 overflow-hidden">
           
           {/* Title Section */}
@@ -781,6 +917,13 @@ function HardwarePageContent() {
                 <p className="text-sm text-gray-600 dark:text-gray-400 mt-1">
                   Processor, memory, storage, and architecture details - {filteredHardware.length} devices
                 </p>
+                <RefreshErrorBanner
+                  error={refreshError}
+                  updatedAt={cachedAt(HARDWARE_URL)}
+                  retrying={retrying}
+                  onRetry={() => { setRetrying(true); setReloadKey(k => k + 1) }}
+                  className="mt-2 w-fit"
+                />
               </div>
               <div className="flex items-center gap-4">
                 <div className="relative max-w-xs">
@@ -790,12 +933,31 @@ function HardwarePageContent() {
                   <input type="text" placeholder="Search devices..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="block w-full pl-10 pr-3 py-1.5 text-sm border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:ring-2 focus:ring-orange-500 focus:border-orange-500" />
                 </div>
                 {(totalActiveFilters > 0 || searchQuery) && <button onClick={clearAllFilters} className="px-4 py-2 text-sm font-medium bg-yellow-100 dark:bg-yellow-900/30 text-yellow-800 dark:text-yellow-200 border border-yellow-300 dark:border-yellow-700 rounded-lg hover:bg-yellow-200 dark:hover:bg-yellow-900/50 transition-colors whitespace-nowrap">Clear Selection</button>}
-                <button onClick={() => { const headers = ['Device Name', 'Serial Number', 'Asset Tag', 'Model', 'Processor', 'Memory', 'Storage', 'Architecture']; const rows = filteredHardware.map(h => [h.deviceName || '', h.serialNumber || '', h.assetTag || '', getDeviceModel(h), getProcessorName(h), formatMemory(h.memory), formatStorage(h.storage).total, h.architecture || ''].map(f => `"${String(f).replace(/"/g, '""')}"`).join(',')); const csv = [headers.join(','), ...rows].join('\n'); const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `hardware-report-${new Date().toISOString().split('T')[0]}.csv`; document.body.appendChild(link); link.click(); document.body.removeChild(link); URL.revokeObjectURL(url); }} className="px-3 py-1.5 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors flex items-center gap-2" title="Export to CSV">
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
-                  Export CSV
-                </button>
+                <ExportCsvButton onClick={() => { const headers = ['Device Name', 'Serial Number', 'Asset Tag', 'Model', 'Processor', 'Memory', 'Storage', 'Architecture']; const rows = filteredHardware.map(h => [h.deviceName || '', h.serialNumber || '', h.assetTag || '', getDeviceModel(h), getProcessorName(h), formatMemory(h.memory), formatStorage(h.storage), h.architecture || ''].map(csvCell).join(',')); const csv = [headers.join(','), ...rows].join('\n'); const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `hardware-report-${new Date().toISOString().split('T')[0]}.csv`; document.body.appendChild(link); link.click(); document.body.removeChild(link); URL.revokeObjectURL(url); }} />
               </div>
             </div>
+            {deepLinkPills.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 mt-3">
+                {deepLinkPills.map(pill => (
+                  <span
+                    key={pill.key}
+                    className="inline-flex items-center gap-1 pl-3 pr-1 py-1 text-xs font-medium rounded-full bg-orange-100 dark:bg-orange-900/40 text-orange-800 dark:text-orange-200 border border-orange-200 dark:border-orange-800"
+                  >
+                    {pill.label}
+                    <button
+                      type="button"
+                      onClick={pill.clear}
+                      aria-label={`Remove filter: ${pill.label}`}
+                      className="rounded-full p-0.5 hover:bg-orange-200 dark:hover:bg-orange-800"
+                    >
+                      <svg className="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                      </svg>
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Selections accordion (shared component) */}
@@ -829,26 +991,28 @@ function HardwarePageContent() {
             </button>
             <CollapsibleSection expanded={effectiveWidgetsExpanded} maxHeight="60vh">
               <div className="pb-4">
-                {/* Horizontal scrollable row */}
+                {/* Horizontal scrollable row. On a wide (desktop) screen the spare width is
+                    shared by every list widget, Models a little more, so no one
+                    widget stretches across half the row. */}
                 <div className="flex gap-4 overflow-x-auto px-6 pb-2">
-                  <div className="flex-1 min-w-[22rem]">
+                  <div className="flex-[1.4] min-w-[22rem]">
                     <HardwareTypeChart devices={platformFilteredHardware} loading={loading} selectedModels={selectedModels} onModelToggle={handleModelToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedMemoryRanges={selectedMemoryRanges} globalSelectedStorageRanges={selectedStorageRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} />
                   </div>
                   {isMacPlatform ? (
-                    <div className="flex-1 min-w-[28rem]">
+                    <div className="flex-[1.4] min-w-[28rem]">
                       <ChipConfigurationChart devices={platformFilteredHardware} loading={loading} selectedChips={selectedChipConfigs} onChipToggle={handleChipConfigToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedModels={selectedModels} globalSelectedMemoryRanges={selectedMemoryRanges} globalSelectedStorageRanges={selectedStorageRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} />
                     </div>
                   ) : (
                     <>
-                      <div className="flex-shrink-0 w-72">
+                      <div className="flex-1 min-w-[18rem]">
                         <ProcessorDistributionChart devices={platformFilteredHardware} loading={loading} selectedProcessors={selectedProcessors} onProcessorToggle={handleProcessorToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedModels={selectedModels} globalSelectedMemoryRanges={selectedMemoryRanges} globalSelectedStorageRanges={selectedStorageRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} />
                       </div>
-                      <div className="flex-shrink-0 w-72">
+                      <div className="flex-1 min-w-[18rem]">
                         <GraphicsDistributionChart devices={platformFilteredHardware} loading={loading} selectedGraphics={selectedGraphics} onGraphicsToggle={handleGraphicsToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedModels={selectedModels} globalSelectedMemoryRanges={selectedMemoryRanges} globalSelectedStorageRanges={selectedStorageRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} globalSelectedProcessors={selectedProcessors} />
                       </div>
                     </>
                   )}
-                  <div className="flex-shrink-0 w-72 flex flex-col gap-4">
+                  <div className="flex-1 min-w-[18rem] flex flex-col gap-4">
                     <MemoryBreakdownChart devices={platformFilteredHardware} loading={loading} selectedMemoryRanges={selectedMemoryRanges} onMemoryRangeToggle={handleMemoryRangeToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedModels={selectedModels} globalSelectedStorageRanges={selectedStorageRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} />
                     <StorageBreakdownChart devices={platformFilteredHardware} loading={loading} selectedStorageRanges={selectedStorageRanges} onStorageRangeToggle={handleStorageRangeToggle} globalSelectedPlatforms={selectedPlatforms} globalSelectedModels={selectedModels} globalSelectedMemoryRanges={selectedMemoryRanges} globalSelectedArchitectures={selectedArchitectures} globalSelectedDeviceTypes={selectedDeviceTypes} />
                   </div>
@@ -872,7 +1036,7 @@ function HardwarePageContent() {
                   <th onClick={() => handleSort('processor')} className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-48 bg-gray-50 dark:bg-gray-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-600 select-none"><div className="flex items-center gap-1">Processor{sortColumn === 'processor' && <svg className={`w-3 h-3 ${sortDirection === 'desc' ? 'rotate-180' : ''}`} fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" /></svg>}</div></th>
                   <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-32 bg-gray-50 dark:bg-gray-700">Graphics</th>
                   <th onClick={() => handleSort('memory')} className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-24 bg-gray-50 dark:bg-gray-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-600 select-none"><div className="flex items-center gap-1">Memory{sortColumn === 'memory' && <svg className={`w-3 h-3 ${sortDirection === 'desc' ? 'rotate-180' : ''}`} fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" /></svg>}</div></th>
-                  <th onClick={() => handleSort('storage')} className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-24 bg-gray-50 dark:bg-gray-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-600 select-none"><div className="flex items-center gap-1">Storage{sortColumn === 'storage' && <svg className={`w-3 h-3 ${sortDirection === 'desc' ? 'rotate-180' : ''}`} fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" /></svg>}</div></th>
+                  <th onClick={() => handleSort('storage')} className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-36 bg-gray-50 dark:bg-gray-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-600 select-none"><div className="flex items-center gap-1">Storage{sortColumn === 'storage' && <svg className={`w-3 h-3 ${sortDirection === 'desc' ? 'rotate-180' : ''}`} fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" /></svg>}</div></th>
                   {!isMacPlatform && <th onClick={() => handleSort('arch')} className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase w-20 bg-gray-50 dark:bg-gray-700 cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-600 select-none"><div className="flex items-center gap-1">Arch{sortColumn === 'arch' && <svg className={`w-3 h-3 ${sortDirection === 'desc' ? 'rotate-180' : ''}`} fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" /></svg>}</div></th>}
                 </tr>
               </thead>
@@ -919,7 +1083,29 @@ function HardwarePageContent() {
                         }
                         const g = hw.gpu || hw.graphics; if (!g) return <div className="text-sm text-gray-500 dark:text-gray-400">Unknown</div>; if (typeof g === 'string') return <FitText minFontSize={11} maxFontSize={14} className="text-gray-900 dark:text-white">{g}</FitText>; if (Array.isArray(g) && g.length > 0) { const first = g[0]; const name = typeof first === 'string' ? first : (first.name || first.model || 'Graphics'); return <div><FitText minFontSize={11} maxFontSize={14} className="text-gray-900 dark:text-white">{name}</FitText>{g.length > 1 && <div className="text-xs text-gray-500 dark:text-gray-400">+{g.length - 1} more</div>}</div>; } if (typeof g === 'object') return <FitText minFontSize={11} maxFontSize={14} className="text-gray-900 dark:text-white">{g.name || g.model || 'Graphics'}</FitText>; return <div className="text-sm text-gray-500 dark:text-gray-400">Unknown</div>; })()}</td>
                       <td className="px-4 py-3 w-24"><div className="text-sm text-gray-900 dark:text-white">{formatMemory(hw.memory)}</div>{hw.memoryModules?.length > 0 && <div className="text-xs text-gray-500 dark:text-gray-400">{hw.memoryModules.length} modules</div>}</td>
-                      <td className="px-4 py-3 w-24">{(() => { const s = formatStorage(hw.storage); return <div><div className="text-sm text-gray-900 dark:text-white">{s.total}</div>{s.free && <div className="text-xs text-gray-500 dark:text-gray-400">{s.free} free</div>}</div>; })()}</td>
+                      <td className="px-4 py-3 w-36">{(() => {
+                        const drives = listDrives(hw.storage)
+                        if (drives.length === 0) return <div className="text-sm text-gray-500 dark:text-gray-400">{formatStorage(hw.storage)}</div>
+                        // Reserve the pill column whenever any drive has a letter, so sizes line up
+                        const anyLetters = drives.some(d => d.letters.length > 0)
+                        return (
+                          <div className="space-y-1.5">
+                            {drives.map((d, i) => (
+                              <div key={i} className="flex items-center gap-2">
+                                {anyLetters && (
+                                  <div className="w-9 flex-shrink-0 flex justify-center">
+                                    {d.letters.length > 0 && <span className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-gray-700 text-[11px] font-medium leading-none text-gray-600 dark:text-gray-300 whitespace-nowrap" title={`Volumes ${d.letters.join(', ')}`}>{d.letters.join(' ')}</span>}
+                                  </div>
+                                )}
+                                <div>
+                                  <div className="text-sm text-gray-900 dark:text-white whitespace-nowrap">{d.size}{d.external && <span className="ml-1 text-xs text-amber-600 dark:text-amber-400">External</span>}</div>
+                                  {d.free && <div className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{d.free} free</div>}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      })()}</td>
                       {!isMacPlatform && <td className="px-4 py-3 w-20 text-sm text-gray-900 dark:text-white">{hw.architecture || 'Unknown'}</td>}
                     </tr>
                   ))
@@ -935,7 +1121,7 @@ function HardwarePageContent() {
 
 export default function HardwarePage() {
   return (
-    <Suspense fallback={<div className="min-h-screen bg-gray-50 dark:bg-black animate-pulse"></div>}>
+    <Suspense fallback={<PageFrameSkeleton />}>
       <HardwarePageContent />
     </Suspense>
   )

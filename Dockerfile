@@ -1,6 +1,6 @@
 # Frontend Dockerfile for Next.js
-# Use Node.js 20 LTS for better security and performance
-FROM node:20-alpine AS base
+# Node.js 24 LTS: 20 is end-of-life and gets no security fixes
+FROM node:24-alpine AS base
 
 # Install dependencies only when needed
 FROM base AS deps
@@ -10,15 +10,14 @@ WORKDIR /app
 
 # Install pnpm. PINNED: `npm install -g pnpm` resolves the latest release the
 # base image can run, so the toolchain moved on its own and broke this build.
-# 10.34.5 is the newest pnpm that supports the Node 20 base above -- 11.x
-# requires Node >=22.13 and dies on `node:sqlite`, and 12.x is a standalone
-# binary that ignores the Node constraint entirely, which is how it got pulled
-# in on 2026-08-26 and turned ignored build scripts into a hard error.
+# 10.34.5 matches pnpm-lock.yaml. 12.x is a standalone binary that ignores the
+# Node constraint, which is how it got pulled in on 2026-08-26 and turned
+# ignored build scripts into a hard error. Move to 11.x deliberately, not by drift.
 RUN npm install -g pnpm@10.34.5
 
 # Install dependencies based on the preferred package manager
 COPY package.json pnpm-lock.yaml* ./
-RUN pnpm install
+RUN pnpm install --frozen-lockfile
 
 # Rebuild the source code only when needed
 FROM base AS builder
@@ -40,6 +39,8 @@ ARG API_BASE_URL=""
 ARG NEXT_PUBLIC_API_BASE_URL=""
 ARG ENABLE_SIGNALR="true"
 ARG WPS_URL=""
+# Bakes demo mode into the image. Not needed for the published image:
+# set DEMO_MODE=true on the running container instead (src/lib/demo-mode.ts).
 ARG NEXT_PUBLIC_DEMO_MODE="false"
 
 # Set build-time environment variables
@@ -58,6 +59,7 @@ ENV NEXT_PUBLIC_WPS_URL=${WPS_URL}
 ENV NEXT_PUBLIC_DEMO_MODE=${NEXT_PUBLIC_DEMO_MODE}
 
 # Build the app
+RUN node -e 'require("node:fs").writeFileSync("build-info.json", JSON.stringify({version:process.env.CONTAINER_IMAGE_TAG, imageTag:process.env.CONTAINER_IMAGE_TAG, buildId:process.env.BUILD_ID, buildTime:process.env.BUILD_TIME}))'
 RUN pnpm build
 
 # Production image, copy all the files and run next
@@ -104,6 +106,7 @@ RUN chown nextjs:nodejs .next
 # https://nextjs.org/docs/advanced-features/output-file-tracing
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+COPY --from=builder --chown=nextjs:nodejs /app/build-info.json ./build-info.json
 
 USER nextjs
 

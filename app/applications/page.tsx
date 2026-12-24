@@ -3,6 +3,8 @@
 // Force dynamic rendering and disable caching for applications page
 export const dynamic = 'force-dynamic'
 
+import { ExportCsvButton } from "@/src/components/ui/ExportCsvButton"
+import { PageFrameSkeleton } from "@/src/components/ui/PageFrameSkeleton"
 import React, { useEffect, useState, Suspense, useMemo, useRef } from "react"
 import Link from "next/link"
 import { useSearchParams, useRouter, usePathname } from "next/navigation"
@@ -12,6 +14,18 @@ import { usePlatformFilterSafe } from '@/src/providers/PlatformFilterProvider'
 import { CollapsibleSection } from '@/src/components/ui/CollapsibleSection'
 import { useScrollCollapse } from '@/src/hooks/useScrollCollapse'
 import DeviceFilters, { FilterOptions as SharedFilterOptions } from '@/src/components/shared/DeviceFilters'
+import { peekCached, rememberCached, trackedFetch } from '@/src/lib/data-cache'
+import { csvCell } from "@/src/lib/csv"
+import { versionRangePredicate } from '@/src/lib/applications/versionRange'
+import { ApplicationVersionDistribution } from './ApplicationVersionDistribution'
+import { normalizeAppNameForReport } from "@/src/lib/applications/appNames"
+
+/** The filters payload, kept for the tab so a return to this page renders at once. */
+const APPLICATIONS_FILTERS_URL = '/api/v1/applications/filters'
+const VERSION_INVENTORY_LIMIT = 5000
+/** Cache key for one generated report: its type plus every input that shapes it. */
+const reportCacheKey = (type: 'usage' | 'versions', inputs: Record<string, unknown>) =>
+  `applications:${type}:${JSON.stringify(inputs)}`
 
 interface ApplicationItem {
   id: string
@@ -158,6 +172,8 @@ interface DeviceAggregate {
 
 interface UtilizationData {
   status: string
+  // Only present when status is 'unavailable', explaining why.
+  message?: string
   applications: UtilizationApp[]
   topUsers: TopUser[]
   singleUserApps: SingleUserApp[]
@@ -209,173 +225,7 @@ function formatDuration(totalSeconds: number): string {
 }
 
 // Ultra-robust application name normalization based on real-world data patterns
-function normalizeAppName(appName: string): string {
-  if (!appName || typeof appName !== 'string') return ''
-  
-  let normalized = appName.trim()
-  if (!normalized) return ''
-  
-  // Step 1: Remove placeholder/junk entries
-  if (normalized.includes('${{') || normalized.includes('}}')) return ''
-  if (normalized === 'Unknown' || normalized === 'N/A') return ''
-  
-  // Step 2: Handle specific product lines first (before generic patterns)
-  
-  // Microsoft Visual C++ Redistributables - consolidate all versions
-  if (normalized.match(/Microsoft Visual C\+\+ \d{4}/i)) {
-    return 'Microsoft Visual C++ Redistributable'
-  }
-  
-  // Microsoft .NET components - aggressive consolidation
-  if (normalized.startsWith('Microsoft.NET') || normalized.includes('Microsoft ASP.NET Core')) {
-    if (normalized.includes('Workload')) return 'Microsoft .NET Workload'
-    if (normalized.includes('Sdk') || normalized.includes('SDK')) return 'Microsoft .NET SDK'
-    if (normalized.includes('ASP.NET Core')) return 'Microsoft ASP.NET Core'
-    if (normalized.includes('Runtime') || normalized.includes('AppHost') || 
-        normalized.includes('Targeting Pack') || normalized.includes('Host FX Resolver')) {
-      return 'Microsoft .NET Runtime'
-    }
-    return 'Microsoft .NET'
-  }
-  
-  // Microsoft Visual Studio Tools
-  if (normalized.includes('Microsoft Visual Studio Tools')) {
-    return 'Microsoft Visual Studio Tools'
-  }
-  
-  // Office 365 / Microsoft 365
-  if (normalized.match(/Microsoft (365|Office 365)/i)) {
-    return 'Microsoft 365'
-  }
-  
-  // Kinect Language Packs - consolidate all language variants
-  if (normalized.match(/Kinect for Windows Speech Recognition Language Pack/i)) {
-    return 'Kinect for Windows Speech Recognition Language Pack'
-  }
-  
-  // Microsoft Language Packs (general pattern)
-  if (normalized.match(/Microsoft.*Language Pack/i)) {
-    return 'Microsoft Language Pack'
-  }
-  
-  // Kits Configuration Installer
-  if (normalized.match(/Kits Configuration Installer/i)) {
-    return 'Kits Configuration Installer'
-  }
-  
-  // VRS/VR related software
-  if (normalized.match(/Kofax VRS/i)) {
-    return 'Kofax VRS'
-  }
-  
-  // Adobe products - normalize across versions
-  if (normalized.startsWith('Adobe ')) {
-    const product = normalized.match(/Adobe ([A-Za-z\s]+)/)?.[1]?.split(/\s+/)[0]
-    if (product && product !== 'AIR') return `Adobe ${product}`
-  }
-  
-  // 7-Zip versions - consolidate all versions
-  if (normalized.match(/^7-Zip/i)) {
-    return '7-Zip'
-  }
-  
-  // Chrome versions
-  if (normalized.match(/Google Chrome|Chrome/i)) {
-    return 'Google Chrome'
-  }
-  
-  // Firefox versions
-  if (normalized.match(/Mozilla Firefox|Firefox/i)) {
-    return 'Mozilla Firefox'
-  }
-  
-  // AMD components
-  if (normalized.startsWith('AMD ') && (normalized.includes('Driver') || normalized.includes('Chipset'))) {
-    if (normalized.includes('Chipset')) return 'AMD Chipset Software'
-    return 'AMD Drivers'
-  }
-  
-  // SOLIDWORKS components
-  if (normalized.includes('SOLIDWORKS')) {
-    if (normalized.includes('3DEXPERIENCE')) return '3DEXPERIENCE for SOLIDWORKS'
-    return 'SOLIDWORKS'
-  }
-  
-  // HP components
-  if (normalized.startsWith('HP ') || normalized.includes('HP ')) {
-    return 'HP Software'
-  }
-  
-  // Step 3: Generic version number removal (more aggressive)
-  
-  // Remove version numbers at the end
-  normalized = normalized
-    // Version patterns: 1.2.3, v1.2, 2024, 2024.1, 20.5.278, etc.
-    .replace(/\s+v?\d+(\.\d+)*(\.\d+)*(\.\d+)*$/i, '')
-    .replace(/\s+\d{4}(\.\d+)*$/i, '') // Year versions
-    .replace(/\s+-\s+\d+(\.\d+)*$/i, '') // Dash versions
-    .replace(/\s+\(\d+(\.\d+)*(\.\d+)*\)$/i, '') // Parentheses versions
-    .replace(/\s+build\s+\d+/i, '') // Build numbers
-    .replace(/\s+\d+(\.\d+)*(\.\d+)*(\.\d+)*$/i, '') // Direct versions
-    
-  // Remove version patterns in the middle (more aggressive)
-  normalized = normalized
-    .replace(/\s+\d{4}\.\d{2}-\d+/i, '') // Anaconda-style versions: 2025.06-0
-    .replace(/\s+\d{1,2}\.\d+\.\d+/i, '') // Standard versions: 10.3.1.3
-    .replace(/\s+\d{4}/i, '') // Year versions in middle
-    .replace(/\s+v\d+(\.\d+)*/i, '') // v-prefixed versions
-  
-  // Step 4: Remove architecture and platform info (more aggressive)
-  normalized = normalized
-    .replace(/\s+(x64|x86|64-bit|32-bit|amd64|i386)$/i, '')
-    .replace(/\s+\((x64|x86|64-bit|32-bit|amd64|i386)\)$/i, '')
-    .replace(/\s+\(Python\s+[\d\.]+\s+(64-bit|32-bit)\)$/i, '')
-    .replace(/\s+\(git\s+[a-f0-9]+\)$/i, '') // Git commit hashes
-    .replace(/\s+\([^)]*bit[^)]*\)/i, '') // Any parentheses with "bit"
-    .replace(/\s+\([^)]*\d+\.\d+\.\d+[^)]*\)/i, '') // Any parentheses with version numbers
-  
-  // Step 5: Remove Microsoft-specific runtime suffixes
-  normalized = normalized
-    .replace(/\s+(Additional Runtime|Minimum Runtime|Redistributable|Shared Framework|Targeting Pack|AppHost Pack|Host FX Resolver|Hosting Support)$/i, '')
-    .replace(/\s+-\s+(en-us|x64|x86|\d+(\.\d+)*)$/i, '') // Language codes and versions with dashes
-  
-  // Step 6: Remove common application suffixes
-  normalized = normalized
-    .replace(/\s+(Desktop|App|Application|Software|Program|Tool|Suite|Client|Server)$/i, '')
-    .replace(/\s+(Pro|Professional|Standard|Basic|Free|Premium|Enterprise|Business|Personal|Home|Student|Education)$/i, '')
-    .replace(/\s+(Trial|Beta|Alpha|RC|Release|Final|Portable|Standalone)$/i, '')
-  
-  // Step 7: Remove update/version info in the middle
-  normalized = normalized
-    .replace(/\s+Update\s+\d+/i, '') // "Update 1", "Update 2024", etc.
-    .replace(/\s+SP\d+/i, '') // Service packs
-    .replace(/\s+Patch\s+\d+/i, '') // Patches
-  
-  // Step 8: Handle specific patterns
-  
-  // Remove language indicators
-  normalized = normalized.replace(/\s+-\s+en-us$/i, '')
-  
-  // Clean up common words that add no value
-  normalized = normalized
-    .replace(/\s+for\s+Windows$/i, '')
-    .replace(/\s+for\s+Microsoft\s+Windows$/i, '')
-    .replace(/\s+Windows\s+Edition$/i, '')
-  
-  // Step 9: Final cleanup
-  normalized = normalized
-    .replace(/\s+/g, ' ') // Normalize whitespace
-    .replace(/\s*-\s*$/, '') // Remove trailing dashes
-    .replace(/^\s*-\s*/, '') // Remove leading dashes
-    .trim()
-    .replace(/\s+$/, '') // Remove trailing space
-    .replace(/^\s+/, '') // Remove leading space
-  
-  // Step 10: Handle empty results
-  if (!normalized || normalized.length < 2) return ''
-  
-  return normalized
-}
+
 
 // Filter function to exclude junk/system applications (more aggressive)
 function shouldIncludeApplication(appName: string): boolean {
@@ -545,12 +395,13 @@ function ApplicationsPageContent() {
     devicesWithData: 0
   })
   const [loading, setLoading] = useState(false)
-  const [filtersLoading, setFiltersLoading] = useState(true)
+  const [filtersLoading, setFiltersLoading] = useState(() => peekCached(APPLICATIONS_FILTERS_URL) === undefined)
   const [loadingProgress, setLoadingProgress] = useState({ current: 0, total: 0 })
   const [loadingMessage, setLoadingMessage] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [filtersExpanded, setFiltersExpanded] = useState(true)
   const [widgetsExpanded, setWidgetsExpanded] = useState(false)
+  const [versionListView, setVersionListView] = useState(false)
   // Selections accordion is open by default while building a report, then
   // collapsed once a report is generated so it doesn't shove the data down.
   const [selectionsExpanded, setSelectionsExpanded] = useState(true)
@@ -617,6 +468,8 @@ function ApplicationsPageContent() {
   const [selectedFleets, setSelectedFleets] = useState<string[]>([])
   const [selectedAreas, setSelectedAreas] = useState<string[]>([])
   const [selectedVersions, setSelectedVersions] = useState<string[]>([])
+  const [olderThan, setOlderThan] = useState('')
+  const [newerThan, setNewerThan] = useState('')
   
   // Track last applied filters to detect changes
   const [lastAppliedFilters, setLastAppliedFilters] = useState<string>('')
@@ -629,9 +482,8 @@ function ApplicationsPageContent() {
   const [pendingReport, setPendingReport] = useState<'usage' | 'versions' | null>(null)
   const [linkCopied, setLinkCopied] = useState(false)
 
-  // Hydrate state from URL once on mount. See URL_STATE_CONVENTIONS.md for the
-  // param contract. Auto-triggers a report load if `type` is in the URL so deep
-  // links like ?type=usage&period=30&apps=Houdini render the report directly.
+  // Hydrate state from URL once on mount. See README.md (Shareable application reports) for the
+  // param contract. Links with an application selection open the Versions report by default.
   useEffect(() => {
     if (hydratedRef.current) return
     try {
@@ -666,7 +518,7 @@ function ApplicationsPageContent() {
       const versions = getList('versions')
 
       const q = sp.get('q') ?? legacySearch
-      const type = sp.get('type') as 'versions' | 'usage' | null
+      const type = sp.get('type') || (apps.length ? 'versions' : null)
       const period = sp.get('period')
       const mode = sp.get('mode') as 'has' | 'missing' | null
 
@@ -679,6 +531,8 @@ function ApplicationsPageContent() {
       if (fleets.length) setSelectedFleets(fleets)
       if (areas.length) setSelectedAreas(areas)
       if (versions.length) setSelectedVersions(versions)
+      setOlderThan(sp.get('olderThan')?.trim() ?? '')
+      setNewerThan(sp.get('newerThan')?.trim() ?? '')
       if (period) {
         const n = parseInt(period, 10)
         if (!Number.isNaN(n)) setUtilizationDays(n)
@@ -745,7 +599,7 @@ function ApplicationsPageContent() {
   const reportPlatformRef = useRef<string | null>(null)
   useEffect(() => {
     if (!hydratedRef.current) return
-    if (!reportType) return
+    if (!reportType || pendingReport) return
     if (loading) return
     if (reportPlatformRef.current === platformFilter) return
     reportPlatformRef.current = platformFilter
@@ -755,7 +609,7 @@ function ApplicationsPageContent() {
       handleLoadVersionsReport()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platformFilter, loading, reportType])
+  }, [platformFilter, loading, reportType, pendingReport])
 
   // Sync state → URL whenever selections, period, reportType, or reportMode
   // change. Skipped during hydration to avoid clobbering the incoming URL.
@@ -779,6 +633,8 @@ function ApplicationsPageContent() {
       if (selectedFleets.length) params.set('fleets', selectedFleets.join(','))
       if (selectedAreas.length) params.set('areas', selectedAreas.join(','))
       if (selectedVersions.length) params.set('versions', selectedVersions.join(','))
+      if (olderThan.trim()) params.set('olderThan', olderThan.trim())
+      if (newerThan.trim()) params.set('newerThan', newerThan.trim())
 
       const qs = params.toString()
       const newUrl = qs ? `${pathname}?${qs}` : pathname
@@ -803,58 +659,58 @@ function ApplicationsPageContent() {
   }, [
     reportType, reportMode, utilizationDays, searchQuery,
     selectedApplications, selectedUsages, selectedCatalogs,
-    selectedLocations, selectedRooms, selectedFleets, selectedAreas, selectedVersions,
+    selectedLocations, selectedRooms, selectedFleets, selectedAreas, selectedVersions, olderThan, newerThan,
   ])
+
+  // Filter options and the device list for the missing report, from one filters payload
+  const applyFiltersPayload = (data: any) => {
+    setFilterOptions({
+      applicationNames: data.applicationNames || [],
+      windowsApplicationNames: data.windowsApplicationNames,
+      macApplicationNames: data.macApplicationNames,
+      usages: data.usages || [],
+      catalogs: data.catalogs || [],
+      locations: data.locations || [],
+      rooms: data.rooms || [],
+      fleets: data.fleets || [],
+      areas: data.areas || [],
+      devicesWithData: data.devices?.length || 0
+    })
+    if (data.devices && Array.isArray(data.devices)) {
+      setAllDevices(data.devices.map((d: any) => ({
+        serialNumber: d.serialNumber,
+        name: d.name || d.serialNumber,
+        usage: d.usage,
+        catalog: d.catalog,
+        location: d.location,
+        room: d.room || d.location
+      })))
+    }
+  }
 
   // Load ALL applications data on mount with progressive loading
   useEffect(() => {
     const fetchAllData = async () => {
       let progressInterval: NodeJS.Timeout | null = null
       try {
-        setFiltersLoading(true)
-        setLoading(true)
-        setError(null)
-        
-        // Check if we have cached data in sessionStorage
-        const cachedData = sessionStorage.getItem('applications-all-data')
-        const cachedTimestamp = sessionStorage.getItem('applications-all-timestamp')
-        const cacheExpiry = 5 * 60 * 1000 // 5 minutes
-        
-        if (cachedData && cachedTimestamp) {
-          const age = Date.now() - parseInt(cachedTimestamp)
-          if (age < cacheExpiry) {
-                        const data = JSON.parse(cachedData)
-            
-            setFilterOptions({
-              applicationNames: data.applicationNames || [],
-              windowsApplicationNames: data.windowsApplicationNames,
-              macApplicationNames: data.macApplicationNames,
-              usages: data.usages || [],
-              catalogs: data.catalogs || [],
-              locations: data.locations || [],
-              rooms: data.rooms || [],
-              fleets: data.fleets || [],
-              areas: data.areas || [],
-              devicesWithData: data.devices?.length || 0
-            })
-            
-            // Don't auto-load applications from cache - let user filter first
-                        
-            setLoadingMessage('Loaded from cache')
-            setLoadingProgress({ current: data.devices?.length || 0, total: data.devices?.length || 0 })
-            setFiltersLoading(false)
-            setLoading(false)
-            return
-          } else {
-                      }
+        // A return visit renders the last filters payload at once and
+        // refreshes it in the background; only a first load shows progress.
+        const cachedFilters = peekCached<any>(APPLICATIONS_FILTERS_URL)
+        if (cachedFilters) {
+          applyFiltersPayload(cachedFilters)
+          setFiltersLoading(false)
+        } else {
+          setFiltersLoading(true)
+          setLoading(true)
         }
+        setError(null)
         
         // Show loading state without specific numbers initially
         setLoadingProgress({ current: 0, total: 0 })
         setLoadingMessage('Loading application data...')
         
         // Use a simple indeterminate progress while filters endpoint loads
-        let estimatedTotal = 100  // placeholder for progress bar
+        const estimatedTotal = 100  // placeholder for progress bar
         let progress = 0
         
         
@@ -870,14 +726,14 @@ function ApplicationsPageContent() {
           setLoadingProgress({ current: Math.floor(progress), total: estimatedTotal })
         }, 200)
         
-        const response = await fetch('/api/v1/applications/filters', {
+        const response = await trackedFetch(APPLICATIONS_FILTERS_URL, {
           cache: 'no-store',
           credentials: 'include',
           headers: {
             'Cache-Control': 'no-cache',
             'Pragma': 'no-cache'
           }
-        })
+        }, { background: cachedFilters !== undefined })
         
         if (!response.ok) {
           console.error('[APPLICATIONS PAGE] Filters API failed:', response.status, response.statusText)
@@ -896,42 +752,9 @@ function ApplicationsPageContent() {
           progressInterval = null
         }
         
-        // Get the actual device count from the response
+        rememberCached(APPLICATIONS_FILTERS_URL, data)
+        applyFiltersPayload(data)
         const actualDeviceCount = data.devices?.length || 0
-        
-        // Use inventory filters directly from API response (already extracted from applications data)
-        const usages = data.usages || []
-        const catalogs = data.catalogs || []
-        const locations = data.locations || []
-        const rooms = data.rooms || []
-        const fleets = data.fleets || []
-        const areas = data.areas || []
-
-
-        setFilterOptions({
-          applicationNames: data.applicationNames || [],
-          windowsApplicationNames: data.windowsApplicationNames,
-          macApplicationNames: data.macApplicationNames,
-          usages,
-          catalogs,
-          locations,
-          rooms,
-          fleets,
-          areas,
-          devicesWithData: actualDeviceCount
-        })
-        
-        // Store all devices for computing missing report
-        if (data.devices && Array.isArray(data.devices)) {
-          setAllDevices(data.devices.map((d: any) => ({
-            serialNumber: d.serialNumber,
-            name: d.name || d.serialNumber,
-            usage: d.usage,
-            catalog: d.catalog,
-            location: d.location,
-            room: d.room || d.location
-          })))
-        }
         
         // Set progress to complete and show UI immediately
         setLoadingMessage('Complete!')
@@ -942,7 +765,10 @@ function ApplicationsPageContent() {
                         
       } catch (error) {
         console.error('[APPLICATIONS PAGE] Error fetching filter options:', error)
-        setError(error instanceof Error ? error.message : 'Failed to load filter options. Please check API connectivity.')
+        // Filters already on screen from the cache stay; the error is for a first load
+        if (peekCached(APPLICATIONS_FILTERS_URL) === undefined) {
+          setError(error instanceof Error ? error.message : 'Failed to load filter options. Please check API connectivity.')
+        }
         setLoadingProgress({ current: 0, total: 0 })
       } finally {
         if (progressInterval) {
@@ -1062,8 +888,26 @@ function ApplicationsPageContent() {
     // actually queried, not whatever platform the user may have flipped to
     // mid-flight.
     const fetchPlatform = platformFilter
+    // The same report generated before in this tab shows at once; the fetch
+    // below refreshes it in the background without the loading view.
+    const usageKey = reportCacheKey('usage', {
+      days: effectiveDays, apps: selectedApplications, usages: selectedUsages, catalogs: selectedCatalogs,
+      locations: selectedLocations, areas: selectedAreas, fleets: selectedFleets, rooms: selectedRooms,
+      platform: fetchPlatform,
+    })
+    const cachedUsage = peekCached<{ utilization: UtilizationData; inventory: ApplicationItem[] | null }>(usageKey)
     try {
-      setLoading(true)
+      if (cachedUsage) {
+        reportPlatformRef.current = fetchPlatform
+        if (cachedUsage.inventory) setApplications(cachedUsage.inventory)
+        setUtilizationData(cachedUsage.utilization)
+        setReportType('usage')
+        setWidgetsExpanded(true)
+        setSelectionsExpanded(false)
+        setLoading(false)
+      } else {
+        setLoading(true)
+      }
       setError(null)
       
       // Clear search field when generating report
@@ -1079,6 +923,7 @@ function ApplicationsPageContent() {
         : ''
       
       // Load inventory data first (for version analysis) - 0-30%
+      let inventoryForCache: ApplicationItem[] | null = null
       if (selectedApplications.length > 0) {
         setLoadingMessage('Loading inventory data for version analysis...')
         setLoadingProgress({ current: 10, total: 100 })
@@ -1088,10 +933,10 @@ function ApplicationsPageContent() {
         const inventoryUrl = `/api/v1/applications?${inventoryParams.toString()}`
                 
         try {
-          const inventoryResponse = await fetch(inventoryUrl, {
+          const inventoryResponse = await trackedFetch(inventoryUrl, {
             cache: 'no-store',
             headers: { 'Cache-Control': 'no-cache' }
-          })
+          }, { background: !!cachedUsage })
           
           setLoadingProgress({ current: 25, total: 100 })
           
@@ -1099,7 +944,8 @@ function ApplicationsPageContent() {
             const inventoryData = await inventoryResponse.json()
             if (Array.isArray(inventoryData)) {
               setApplications(inventoryData)
-                          }
+              inventoryForCache = inventoryData
+            }
           }
         } catch (invError) {
           console.warn('Failed to load inventory data:', invError)
@@ -1143,13 +989,13 @@ function ApplicationsPageContent() {
             
       setLoadingProgress({ current: 40, total: 100 })
       
-      const response = await fetch(url, {
+      const response = await trackedFetch(url, {
         cache: 'no-store',
         headers: {
           'Cache-Control': 'no-cache',
           'Pragma': 'no-cache'
         }
-      })
+      }, { background: !!cachedUsage })
       
       setLoadingProgress({ current: 80, total: 100 })
       
@@ -1170,6 +1016,7 @@ function ApplicationsPageContent() {
         // load completes. Use the captured fetchPlatform (not current
         // platformFilter) in case the user flipped while the fetch was in flight.
         reportPlatformRef.current = fetchPlatform
+        rememberCached(usageKey, { utilization: data, inventory: inventoryForCache ?? cachedUsage?.inventory ?? null })
         setUtilizationData(data)
         setReportType('usage')
         setWidgetsExpanded(true)
@@ -1194,7 +1041,8 @@ function ApplicationsPageContent() {
     } catch (error) {
       console.error('Failed to load utilization data:', error)
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
-      setError(errorMessage)
+      // A cached report stays on screen when its refresh fails
+      if (!cachedUsage) setError(errorMessage)
     } finally {
       setLoading(false)
       setFiltersExpanded(false) // Collapse accordion after report loads
@@ -1206,8 +1054,23 @@ function ApplicationsPageContent() {
   // Load versions-only report (inventory data with version distribution, no usage analytics)
   const handleLoadVersionsReport = async () => {
     const fetchPlatform = platformFilter
+    const versionsKey = reportCacheKey('versions', {
+      apps: selectedApplications, usages: selectedUsages, catalogs: selectedCatalogs, locations: selectedLocations,
+      areas: selectedAreas, fleets: selectedFleets, rooms: selectedRooms, platform: fetchPlatform,
+    })
+    const cachedVersions = peekCached<{ inventory: ApplicationItem[]; distribution: typeof versionDistributionServer }>(versionsKey)
     try {
-      setLoading(true)
+      if (cachedVersions) {
+        reportPlatformRef.current = fetchPlatform
+        setApplications(cachedVersions.inventory)
+        setVersionDistributionServer(cachedVersions.distribution)
+        setReportType('versions')
+        setSelectionsExpanded(false)
+        setUtilizationData(null)
+        setLoading(false)
+      } else {
+        setLoading(true)
+      }
       setError(null)
       setSearchQuery('')
       
@@ -1231,9 +1094,8 @@ function ApplicationsPageContent() {
       if (selectedRooms.length) inventoryParams.set('rooms', selectedRooms.join(','))
       if (selectedLocations.length) inventoryParams.set('locations', selectedLocations.join(','))
       if (platformFilter !== 'all') inventoryParams.set('platforms', platformFilter)
-      // Without an applicationNames filter, raise the per-page cap so the broader
-      // scope (e.g. area=Animation) still surfaces enough apps to render the report.
-      if (!selectedAppsParam) inventoryParams.set('limit', '5000')
+      // Request the full page so version cutoffs can see past the API's default 500 rows.
+      inventoryParams.set('limit', String(VERSION_INVENTORY_LIMIT))
 
       const inventoryUrl = `/api/v1/applications?${inventoryParams.toString()}`
 
@@ -1257,9 +1119,9 @@ function ApplicationsPageContent() {
         : null
 
       const [inventoryResponse, distributionResponse] = await Promise.all([
-        fetch(inventoryUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' } }),
+        trackedFetch(inventoryUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' } }, { background: !!cachedVersions }),
         distributionUrl
-          ? fetch(distributionUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' } })
+          ? trackedFetch(distributionUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' } }, { background: !!cachedVersions })
           : Promise.resolve(null),
       ])
 
@@ -1313,6 +1175,7 @@ function ApplicationsPageContent() {
         // Pin the platform the data was fetched for so the refetch-on-platform
         // effect doesn't fire immediately after this load completes.
         reportPlatformRef.current = fetchPlatform
+        rememberCached(versionsKey, { inventory: inventoryData, distribution: distributionData })
         setApplications(inventoryData)
         setVersionDistributionServer(distributionData)
         setReportType('versions')
@@ -1336,6 +1199,7 @@ function ApplicationsPageContent() {
     } catch (error) {
       console.error('Failed to load versions data:', error)
       const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred'
+      if (cachedVersions) return
       setError(errorMessage)
     } finally {
       setLoading(false)
@@ -1504,7 +1368,9 @@ function ApplicationsPageContent() {
   })
 
   // Filter applications for display (includes version filter for table)
+  const matchesRange = versionRangePredicate(olderThan, newerThan)
   const filteredApplications = baseFilteredApplications.filter(app => {
+    if (!matchesRange(app.version)) return false
     const matchesVersions = selectedVersions.length === 0 || 
       selectedVersions.some(versionFilter => {
         // Handle both app-specific (appName:version) and general version filters
@@ -1512,7 +1378,7 @@ function ApplicationsPageContent() {
           const [filterAppName, filterVersion] = versionFilter.split(':')
           if (filterVersion === 'Unknown') return false
           // Compare using NORMALIZED app name (since versionAnalysis uses normalized names)
-          const normalizedAppName = normalizeAppName(app.name)
+          const normalizedAppName = normalizeAppNameForReport(app.name)
           return normalizedAppName === filterAppName && app.version === filterVersion
         } else {
           if (versionFilter === 'Unknown') return false
@@ -1630,6 +1496,8 @@ function ApplicationsPageContent() {
     setSelectedFleets([])
     setSelectedAreas([])
     setSelectedVersions([])
+    setOlderThan('')
+    setNewerThan('')
     setSearchQuery('')
     // Don't clear applications data - just clear error state
     setError(null)
@@ -1649,6 +1517,8 @@ function ApplicationsPageContent() {
     setSelectedFleets([])
     setSelectedAreas([])
     setSelectedVersions([])
+    setOlderThan('')
+    setNewerThan('')
     setSearchQuery('')
     setError(null)
     setFiltersExpanded(true)
@@ -1753,12 +1623,12 @@ function ApplicationsPageContent() {
       // app like "Houdini Launcher" returned by the server would render under
       // its raw name on the chart, but `selectedVersions` would store
       // `"Houdini Launcher:21.0.440"` and the table-filter compare against
-      // `normalizeAppName(app.name)` (which yields "Houdini") would never
+      // `normalizeAppNameForReport(app.name)` (which yields "Houdini") would never
       // match. Collisions sum per-version so two raw apps that normalize to
       // the same name behave identically to the client fold.
       const analysis: VersionAnalysis = {}
       for (const [appName, bucket] of Object.entries(versionDistributionServer)) {
-        const key = normalizeAppName(appName) || appName
+        const key = normalizeAppNameForReport(appName) || appName
         const target = analysis[key] || (analysis[key] = {})
         for (const [version, count] of Object.entries(bucket.versions)) {
           target[version] = (target[version] || 0) + count
@@ -1770,7 +1640,7 @@ function ApplicationsPageContent() {
     const analysis: VersionAnalysis = {}
     baseFilteredApplications.forEach(app => {
       // Use normalized name as the key (same as what's in filterOptions.applicationNames)
-      const normalizedName = normalizeAppName(app.name)
+      const normalizedName = normalizeAppNameForReport(app.name)
       if (!normalizedName) return // Skip if normalization results in empty string
 
       if (!analysis[normalizedName]) {
@@ -1782,6 +1652,27 @@ function ApplicationsPageContent() {
 
     return analysis
   }, [baseFilteredApplications, versionDistributionServer])
+
+  const versionDistributionControls = {
+    selectedVersions,
+    listView: versionListView,
+    onViewChange: () => setVersionListView(value => !value),
+    onVersionSelect: toggleVersion,
+  }
+  const usageDistribution = utilizationData?.versionDistribution && (
+    <ApplicationVersionDistribution
+      cards={Object.entries(utilizationData.versionDistribution)
+        .filter(([name]) => selectedApplications.length === 0 || selectedApplications.some(app =>
+          name.toLowerCase().includes(app.toLowerCase()) || app.toLowerCase().includes(name.toLowerCase())
+        ))
+        .map(([name, { versions, totalDevices }]) => ({
+          name, total: totalDevices,
+          versions: Object.fromEntries(Object.entries(versions).map(([version, info]) => [version, info.count])),
+        }))
+        .sort((a, b) => b.total - a.total)}
+      {...versionDistributionControls}
+    />
+  )
 
   const [widgetMetric, setWidgetMetric] = useState<'hours' | 'launches'>('launches')
 
@@ -1859,6 +1750,85 @@ function ApplicationsPageContent() {
     return { grandTotal, byLocation, byCatalog, byUsage, byArea, byFleet, bins, deviceCount: devices.length }
   }, [utilizationData, widgetMetric, enabledApps])
 
+  // Per-application ranking for the Applications widget. Built from every app
+  // in the report, not just the enabled ones, so a bar stays on screen (dimmed)
+  // after it is filtered out and can be clicked back in.
+  const [appWidgetShowAll, setAppWidgetShowAll] = useState(false)
+  const appUsageRanking = useMemo(() => {
+    const apps = utilizationData?.applications ?? []
+    const valueOf = (a: UtilizationApp) => widgetMetric === 'hours'
+      ? (a.activeHours ?? a.totalHours ?? 0)
+      : (a.launchCount ?? 0)
+    return apps
+      .map(a => [a.name, valueOf(a)] as [string, number])
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1])
+  }, [utilizationData?.applications, widgetMetric])
+
+  // Clicking a bar in the Applications widget narrows the table to that app;
+  // further clicks add or remove apps, and clearing the last one (or selecting
+  // every one) returns to the full report.
+  const appWidgetHasSelection = !!enabledApps && enabledApps.size < appsInReport.length
+  const toggleAppWidgetBar = (name: string) => {
+    setEnabledApps(prev => {
+      const all = new Set(appsInReport)
+      if (!prev || prev.size >= appsInReport.length) return new Set([name])
+      const next = new Set(prev)
+      if (next.has(name)) next.delete(name)
+      else next.add(name)
+      return next.size === 0 || next.size >= appsInReport.length ? all : next
+    })
+  }
+
+  // Clicking a usage type, catalog, fleet, area or location in a widget adds
+  // it to (or removes it from) the report's own filters, the same ones the
+  // Selections panel sets, and regenerates the report so every figure on the
+  // page is recomputed for the narrower scope. The reload runs from an effect
+  // so it reads the updated selections rather than the ones captured when
+  // the click handler was created.
+  type WidgetFilterDim = 'usage' | 'catalog' | 'fleet' | 'area' | 'location'
+  const [widgetFilterNonce, setWidgetFilterNonce] = useState(0)
+  useEffect(() => {
+    if (widgetFilterNonce === 0 || reportType !== 'usage') return
+    handleLoadUtilization()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [widgetFilterNonce])
+  const widgetFilterList = (dim: WidgetFilterDim): string[] => {
+    switch (dim) {
+      case 'usage': return selectedUsages
+      case 'catalog': return selectedCatalogs
+      case 'fleet': return selectedFleets
+      case 'area': return selectedAreas
+      case 'location': return selectedRooms
+    }
+  }
+  const isWidgetFilterActive = (dim: WidgetFilterDim, value: string) =>
+    widgetFilterList(dim).some(v => v.toLowerCase() === value.toLowerCase())
+  const filterFromWidget = (dim: WidgetFilterDim, value: string) => {
+    if (loading) return
+    switch (dim) {
+      case 'usage': toggleUsage(value.toLowerCase()); break
+      case 'catalog': toggleCatalog(value.toLowerCase()); break
+      case 'fleet': toggleFleet(value); break
+      case 'area': toggleArea(value); break
+      case 'location': toggleRoom(value); break
+    }
+    setWidgetFilterNonce(n => n + 1)
+  }
+
+  // A widget whose filters leave it a single row says nothing a reader cannot
+  // already see from the filter itself, so it is hidden.
+  const widgetVisibility = {
+    usage: utilizationAggregates.byUsage.length > 1,
+    catalog: utilizationAggregates.byCatalog.length > 1,
+    distribution: utilizationAggregates.bins.filter(b => b.count > 0).length > 1,
+    fleet: utilizationAggregates.byFleet.length > 1,
+    area: utilizationAggregates.byArea.length > 1,
+    location: utilizationAggregates.byLocation.length > 1,
+    applications: appUsageRanking.length > 1,
+  }
+  const anyWidgetVisible = Object.values(widgetVisibility).some(Boolean)
+
   const widgetMetricLabel = widgetMetric === 'hours' ? 'Hours' : 'Launches'
   const fmtWidgetVal = (v: number) => widgetMetric === 'hours' ? `${v.toFixed(0)}h` : v.toLocaleString()
 
@@ -1869,7 +1839,7 @@ function ApplicationsPageContent() {
     return (
       <div className="min-h-screen bg-gray-50 dark:bg-black">
         <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 sticky top-0 z-50">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="page-container px-4 sm:px-6 lg:px-8">
             <div className="flex items-center justify-between h-16">
               <div className="flex items-center gap-4 min-w-0 flex-1">
                 <Link href="/dashboard" className="flex items-center gap-2 text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white transition-colors">
@@ -1934,7 +1904,7 @@ function ApplicationsPageContent() {
   return (
     <div className="h-[calc(100vh-4rem)] bg-gray-50 dark:bg-black flex flex-col overflow-hidden">
       {/* Main Content */}
-      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 pt-4 sm:pt-8 flex flex-col min-h-0">
+      <div className="flex-1 page-container px-4 sm:px-6 lg:px-8 pb-4 sm:pb-8 pt-4 sm:pt-8 flex flex-col min-h-0">
         <div className="flex-1 bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 flex flex-col min-h-0 overflow-hidden">
 
           {/* Header Section */}
@@ -2193,8 +2163,7 @@ function ApplicationsPageContent() {
 
               {/* Export CSV Button - Usage Report */}
               {reportType === 'usage' && utilizationData && utilizationData.applications.length > 0 && (
-                <button
-                  onClick={() => {
+                <ExportCsvButton onClick={() => {
                     const csvContent = [
                       // Active hours leads, because this export is what gets
                       // handed to a faculty head. Process hours is kept but
@@ -2212,7 +2181,7 @@ function ApplicationsPageContent() {
                         app.userCount,
                         app.lastUsed || '',
                         app.isSingleUser ? 'Yes' : 'No'
-                      ].map(field => `"${String(field).replace(/"/g, '""')}"`).join(','))
+                      ].map(csvCell).join(','))
                     ].join('\n')
                     
                     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
@@ -2220,20 +2189,12 @@ function ApplicationsPageContent() {
                     link.href = URL.createObjectURL(blob)
                     link.download = `applications-usage-${utilizationDays}days-${new Date().toISOString().split('T')[0]}.csv`
                     link.click()
-                  }}
-                  className="px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm rounded-lg transition-colors whitespace-nowrap font-medium flex items-center gap-2"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  Export Usage CSV
-                </button>
+                  }} label="Export Usage CSV" />
               )}
               
               {/* Export CSV Button - Versions Report (handles both installed and missing modes) */}
               {reportType === 'versions' && (sortedApplications.length > 0 || (reportMode === 'missing' && missingDevices.length > 0)) && (
-                <button
-                  onClick={() => {
+                <ExportCsvButton onClick={() => {
                     if (reportMode === 'missing') {
                       // Export missing devices report
                       const appNames = selectedApplications.join(', ')
@@ -2245,7 +2206,7 @@ function ApplicationsPageContent() {
                           device.location || '',
                           device.catalog || '',
                           appNames
-                        ].map(field => `"${String(field).replace(/"/g, '""')}"`).join(','))
+                        ].map(csvCell).join(','))
                       ].join('\n')
                       
                       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
@@ -2267,7 +2228,7 @@ function ApplicationsPageContent() {
                           app.location || '',
                           app.deviceName || app.serialNumber,
                           app.serialNumber,
-                        ].map(field => `"${String(field).replace(/"/g, '""')}"`).join(','))
+                        ].map(csvCell).join(','))
                       ].join('\n')
                       
                       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
@@ -2276,16 +2237,7 @@ function ApplicationsPageContent() {
                       link.download = `applications-${new Date().toISOString().split('T')[0]}.csv`
                       link.click()
                     }
-                  }}
-                  className={`px-4 py-2 text-white text-sm rounded-lg transition-colors whitespace-nowrap font-medium flex items-center gap-2 ${
-                    reportMode === 'missing' ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700'
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  {reportMode === 'missing' ? 'Export Missing CSV' : 'Export CSV'}
-                </button>
+                  }} label={reportMode === 'missing' ? 'Export Missing CSV' : 'Export CSV'} />
               )}
               
               </div>
@@ -2552,310 +2504,28 @@ function ApplicationsPageContent() {
           )}
           
 
-          {/* Version Distribution Widget - Shows for Usage Report drill-down (version selected) */}
-          {reportType === 'usage' && utilizationData && utilizationData.versionDistribution && Object.keys(utilizationData.versionDistribution).length > 0 && selectedVersions.length > 0 && (
-            <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
-              <div className="px-6 py-4">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-                  <svg className="w-5 h-5 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-                  </svg>
-                  Version Distribution
-                  {selectedVersions.length > 0 && (
-                    <span className="text-sm font-normal text-gray-500 dark:text-gray-400">
-                      ({selectedVersions.length} selected)
-                    </span>
-                  )}
-                  {selectedApplications.length > 0 && (
-                    <span className="text-sm font-normal text-blue-500 dark:text-blue-400">
-                      - Showing {selectedApplications.length} selected app{selectedApplications.length !== 1 ? 's' : ''}
-                    </span>
-                  )}
-                </h3>
-                {/* Horizontal scrollable container for apps - filtered by selectedApplications */}
-                <div className="flex overflow-x-auto gap-4 pb-2" style={{ scrollbarWidth: 'thin' }}>
-                  {Object.keys(utilizationData.versionDistribution)
-                    // Filter to only show selected apps (if any are selected)
-                    .filter(appName => {
-                      if (selectedApplications.length === 0) {
-                        // No app filter - show top apps by device count (limit to prevent overwhelming)
-                        return true
-                      }
-                      // Check if this app matches any selected application (case-insensitive partial match)
-                      return selectedApplications.some(selected => 
-                        appName.toLowerCase().includes(selected.toLowerCase()) ||
-                        selected.toLowerCase().includes(appName.toLowerCase())
-                      )
-                    })
-                    .sort((a, b) => {
-                      // Sort by total devices descending
-                      const aTotal = utilizationData.versionDistribution![a].totalDevices
-                      const bTotal = utilizationData.versionDistribution![b].totalDevices
-                      return bTotal - aTotal
-                    })
-                    .map(appName => {
-                      const appData = utilizationData.versionDistribution![appName]
-                      const versions = appData.versions
-                      const sortedVersions = Object.entries(versions)
-                        .sort(([vA,], [vB,]) => vB.localeCompare(vA, undefined, { numeric: true, sensitivity: 'base' }))
-                      const total = appData.totalDevices
-                      
-                      return (
-                        <div 
-                          key={appName} 
-                          className="flex-shrink-0 w-64 bg-gray-50 dark:bg-gray-700 rounded-lg p-4 border border-gray-200 dark:border-gray-600"
-                        >
-                          <div className="flex items-center justify-between mb-3">
-                            <h4 className="text-sm font-semibold text-gray-900 dark:text-white truncate" title={appName}>
-                              {appName}
-                            </h4>
-                            <span className="text-xs text-gray-500 dark:text-gray-400 ml-2 whitespace-nowrap">
-                              {total} device{total !== 1 ? 's' : ''}
-                            </span>
-                          </div>
-                          {/* Scrollable version list with max height */}
-                          <div className="space-y-2 max-h-48 overflow-y-auto">
-                            {sortedVersions.map(([version, versionInfo]) => {
-                              const count = versionInfo.count
-                              const percentage = Math.round((count / total) * 100)
-                              const versionFilter = `${appName}:${version}`
-                              const isSelected = selectedVersions.includes(versionFilter)
-                              return (
-                                <div 
-                                  key={version} 
-                                  className={`p-2 rounded cursor-pointer transition-colors ${
-                                    isSelected 
-                                      ? 'bg-blue-100 dark:bg-blue-900 border-2 border-blue-500' 
-                                      : 'hover:bg-gray-100 dark:hover:bg-gray-600 border-2 border-transparent'
-                                  }`}
-                                  onClick={() => toggleVersion(version, appName)}
-                                  title="Click to show devices with this version"
-                                >
-                                  <div className="flex items-center justify-between mb-1">
-                                    <span className={`text-xs font-medium ${
-                                      isSelected 
-                                        ? 'text-blue-700 dark:text-blue-300 font-bold' 
-                                        : 'text-gray-700 dark:text-gray-300'
-                                    }`}>
-                                      v{version}
-                                    </span>
-                                    <span className="text-xs text-gray-500 dark:text-gray-400">
-                                      {count} ({percentage}%)
-                                    </span>
-                                  </div>
-                                  <div className="w-full bg-gray-200 dark:bg-gray-500 rounded-full h-1.5">
-                                    <div 
-                                      className={`h-1.5 rounded-full transition-all duration-300 ${
-                                        isSelected ? 'bg-blue-700' : 'bg-blue-600'
-                                      }`}
-                                      style={{ width: `${percentage}%` }}
-                                    ></div>
-                                  </div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      )
-                    })}
-                </div>
-                {Object.keys(utilizationData.versionDistribution).length === 0 && (
-                  <div className="text-center py-4 text-gray-500 dark:text-gray-400">
-                    No version data available
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+          {reportType === 'usage' && selectedVersions.length > 0 && usageDistribution}
 
-          {/* Version Distribution Widget - Shows for Versions Report (computed from applications) */}
           {reportType === 'versions' && Object.keys(versionAnalysis).length > 0 && (
-            <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
-              <div className="px-6 py-4">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-                  <svg className="w-5 h-5 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-                  </svg>
-                  Version Distribution
-                  {selectedVersions.length > 0 && (
-                    <span className="text-sm font-normal text-gray-500 dark:text-gray-400">
-                      ({selectedVersions.length} selected)
-                    </span>
-                  )}
-                  {selectedApplications.length > 0 && (
-                    <span className="text-sm font-normal text-blue-500 dark:text-blue-400">
-                      - {selectedApplications.length} app{selectedApplications.length !== 1 ? 's' : ''} filtered
-                    </span>
-                  )}
-                </h3>
-                {/* Horizontal scrollable container for apps */}
-                <div className="flex overflow-x-auto gap-4 pb-2" style={{ scrollbarWidth: 'thin' }}>
-                  {Object.keys(versionAnalysis)
-                    .sort((a, b) => {
-                      // Sort by total devices descending
-                      const aTotal = Object.values(versionAnalysis[a]).reduce((sum, count) => sum + count, 0)
-                      const bTotal = Object.values(versionAnalysis[b]).reduce((sum, count) => sum + count, 0)
-                      return bTotal - aTotal
-                    })
-                    .slice(0, 50) // Limit to prevent overwhelming
-                    .map(appName => {
-                      const versions = versionAnalysis[appName]
-                      const sortedVersions = Object.entries(versions)
-                        .sort(([vA,], [vB,]) => vB.localeCompare(vA, undefined, { numeric: true, sensitivity: 'base' }))
-                      const total = Object.values(versions).reduce((sum, count) => sum + count, 0)
-                      
-                      return (
-                        <div 
-                          key={appName} 
-                          className="flex-shrink-0 w-64 bg-gray-50 dark:bg-gray-700 rounded-lg p-4 border border-gray-200 dark:border-gray-600"
-                        >
-                          <div className="flex items-center justify-between mb-3">
-                            <h4 className="text-sm font-semibold text-gray-900 dark:text-white truncate" title={appName}>
-                              {appName}
-                            </h4>
-                            <span className="text-xs text-gray-500 dark:text-gray-400 ml-2 whitespace-nowrap">
-                              {total} device{total !== 1 ? 's' : ''}
-                            </span>
-                          </div>
-                          {/* Scrollable version list with max height */}
-                          <div className="space-y-2 max-h-48 overflow-y-auto">
-                            {sortedVersions.map(([version, count]) => {
-                              const percentage = Math.round((count / total) * 100)
-                              const versionFilter = `${appName}:${version}`
-                              const isSelected = selectedVersions.includes(versionFilter)
-                              return (
-                                <div 
-                                  key={version} 
-                                  className={`p-2 rounded cursor-pointer transition-colors ${
-                                    isSelected 
-                                      ? 'bg-blue-100 dark:bg-blue-900 border-2 border-blue-500' 
-                                      : 'bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 hover:bg-blue-50 dark:hover:bg-blue-900/30'
-                                  }`}
-                                  onClick={() => toggleVersion(version, appName)}
-                                  title="Click to filter devices with this version"
-                                >
-                                  <div className="flex items-center justify-between mb-1">
-                                    <span className={`text-xs font-medium ${
-                                      isSelected 
-                                        ? 'text-blue-700 dark:text-blue-300 font-bold' 
-                                        : 'text-gray-700 dark:text-gray-300'
-                                    }`}>
-                                      v{version}
-                                    </span>
-                                    <span className="text-xs text-gray-500 dark:text-gray-400">
-                                      {count} ({percentage}%)
-                                    </span>
-                                  </div>
-                                  <div className="w-full bg-gray-200 dark:bg-gray-500 rounded-full h-1.5">
-                                    <div 
-                                      className={`h-1.5 rounded-full transition-all duration-300 ${
-                                        isSelected ? 'bg-blue-700' : 'bg-blue-600'
-                                      }`}
-                                      style={{ width: `${percentage}%` }}
-                                    ></div>
-                                  </div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      )
-                    })}
-                </div>
-              </div>
-            </div>
+            <ApplicationVersionDistribution
+              cards={Object.entries(versionAnalysis)
+                .map(([name, versions]) => ({
+                  name, versions, total: Object.values(versions).reduce((sum, count) => sum + count, 0),
+                }))
+                .sort((a, b) => b.total - a.total)
+                .slice(0, 50)}
+              {...versionDistributionControls}
+            />
           )}
 
-          {/* Usage Report Content - single scrollable container for version distribution, analytics, and table */}
+          {/* The chart, usage analytics and table share a scroll container. */}
           {reportType === 'usage' && utilizationData && selectedVersions.length === 0 && (
             <div ref={tableContainerRef} className="flex-1 overflow-auto min-h-0 table-scrollbar">
-              {/* Version Distribution Widget - inside scroll container */}
-              {utilizationData.versionDistribution && Object.keys(utilizationData.versionDistribution).length > 0 && (
-                <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
-                  <div className="px-6 py-4">
-                    <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-4 flex items-center gap-2">
-                      <svg className="w-5 h-5 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-                      </svg>
-                      Version Distribution
-                      {selectedApplications.length > 0 && (
-                        <span className="text-sm font-normal text-blue-500 dark:text-blue-400">
-                          - Showing {selectedApplications.length} selected app{selectedApplications.length !== 1 ? 's' : ''}
-                        </span>
-                      )}
-                    </h3>
-                    <div className="flex overflow-x-auto gap-4 pb-2" style={{ scrollbarWidth: 'thin' }}>
-                      {Object.keys(utilizationData.versionDistribution)
-                        .filter(appName => {
-                          if (selectedApplications.length === 0) return true
-                          return selectedApplications.some(selected =>
-                            appName.toLowerCase().includes(selected.toLowerCase()) ||
-                            selected.toLowerCase().includes(appName.toLowerCase())
-                          )
-                        })
-                        .sort((a, b) => {
-                          const aTotal = utilizationData.versionDistribution![a].totalDevices
-                          const bTotal = utilizationData.versionDistribution![b].totalDevices
-                          return bTotal - aTotal
-                        })
-                        .map(appName => {
-                          const appData = utilizationData.versionDistribution![appName]
-                          const versions = appData.versions
-                          const sortedVersions = Object.entries(versions)
-                            .sort(([vA,], [vB,]) => vB.localeCompare(vA, undefined, { numeric: true, sensitivity: 'base' }))
-                          const total = appData.totalDevices
-                          return (
-                            <div key={appName} className="flex-shrink-0 w-64 bg-gray-50 dark:bg-gray-700 rounded-lg p-4 border border-gray-200 dark:border-gray-600">
-                              <div className="flex items-center justify-between mb-3">
-                                <h4 className="text-sm font-semibold text-gray-900 dark:text-white truncate" title={appName}>{appName}</h4>
-                                <span className="text-xs text-gray-500 dark:text-gray-400 ml-2 whitespace-nowrap">{total} device{total !== 1 ? 's' : ''}</span>
-                              </div>
-                              <div className="space-y-2 max-h-48 overflow-y-auto">
-                                {sortedVersions.map(([version, versionInfo]) => {
-                                  const count = versionInfo.count
-                                  const percentage = Math.round((count / total) * 100)
-                                  const versionFilter = `${appName}:${version}`
-                                  const isSelected = selectedVersions.includes(versionFilter)
-                                  return (
-                                    <div
-                                      key={version}
-                                      className={`p-2 rounded cursor-pointer transition-colors ${
-                                        isSelected
-                                          ? 'bg-blue-100 dark:bg-blue-900 border-2 border-blue-500'
-                                          : 'hover:bg-gray-100 dark:hover:bg-gray-600 border-2 border-transparent'
-                                      }`}
-                                      onClick={() => toggleVersion(version, appName)}
-                                      title="Click to show devices with this version"
-                                    >
-                                      <div className="flex items-center justify-between mb-1">
-                                        <span className={`text-xs font-medium ${
-                                          isSelected ? 'text-blue-700 dark:text-blue-300 font-bold' : 'text-gray-700 dark:text-gray-300'
-                                        }`}>v{version}</span>
-                                        <span className="text-xs text-gray-500 dark:text-gray-400">{count} ({percentage}%)</span>
-                                      </div>
-                                      <div className="w-full bg-gray-200 dark:bg-gray-500 rounded-full h-1.5">
-                                        <div
-                                          className={`h-1.5 rounded-full transition-all duration-300 ${
-                                            isSelected ? 'bg-blue-700' : 'bg-blue-600'
-                                          }`}
-                                          style={{ width: `${percentage}%` }}
-                                        />
-                                      </div>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            </div>
-                          )
-                        })}
-                    </div>
-                  </div>
-                </div>
-              )}
+              {usageDistribution}
               {/* Widgets accordion — aggregate stats across the selected apps,
                   rolled up by inventory dimension. Mirrors the per-app view at
                   /applications/usage/[appName]. */}
-              {(utilizationData.devicesAggregate?.length ?? 0) > 0 && (
+              {(utilizationData.devicesAggregate?.length ?? 0) > 0 && anyWidgetVisible && (
                 <div className={widgetsExpanded ? '' : 'border-b border-gray-200 dark:border-gray-700'}>
                   <button
                     onClick={() => setWidgetsExpanded(!effectiveWidgetsExpanded)}
@@ -2901,29 +2571,39 @@ function ApplicationsPageContent() {
                 </div>
               )}
 
-              <CollapsibleSection expanded={effectiveWidgetsExpanded && (utilizationData.devicesAggregate?.length ?? 0) > 0}>
+              <CollapsibleSection expanded={effectiveWidgetsExpanded && (utilizationData.devicesAggregate?.length ?? 0) > 0 && anyWidgetVisible}>
                 <div className="px-6 py-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
                   {/* Row 1: By Usage | By Catalog | Distribution */}
 
                   {/* By Usage Type */}
-                  {utilizationAggregates.byUsage.length > 0 && (
+                  {widgetVisibility.usage && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Usage Type</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byUsage.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('usage', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byUsage.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('usage', name)}
+                            aria-pressed={isWidgetFilterActive('usage', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('usage', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -2932,31 +2612,41 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
                   )}
 
                   {/* By Catalog */}
-                  {utilizationAggregates.byCatalog.length > 0 && (
+                  {widgetVisibility.catalog && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Catalog</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byCatalog.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('catalog', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byCatalog.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('catalog', name)}
+                            aria-pressed={isWidgetFilterActive('catalog', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('catalog', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -2965,14 +2655,14 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
                   )}
 
                   {/* Device Distribution */}
-                  {utilizationAggregates.bins.some(b => b.count > 0) && (
+                  {widgetVisibility.distribution && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         Device {widgetMetricLabel} Distribution
@@ -3001,24 +2691,34 @@ function ApplicationsPageContent() {
                   {/* Row 2: By Fleet | By Area | By Location */}
 
                   {/* By Fleet */}
-                  {utilizationAggregates.byFleet.length > 0 && (
+                  {widgetVisibility.fleet && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{widgetMetricLabel} by Fleet</h3>
                       <div className="flex h-4 rounded overflow-hidden bg-gray-200 dark:bg-gray-700">
                         {utilizationAggregates.byFleet.map(([name, val], i) => (
-                          <div
+                          <button
+                            type="button"
                             key={name}
+                            onClick={() => filterFromWidget('fleet', name)}
+                            className="h-full hover:opacity-80"
                             style={{
                               width: `${(val / utilizationAggregates.grandTotal) * 100}%`,
                               backgroundColor: widgetPalette[i % widgetPalette.length],
                             }}
-                            title={`${name}: ${fmtWidgetVal(val)}`}
+                            title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
                           />
                         ))}
                       </div>
                       <div className="mt-3 flex flex-col gap-1">
                         {utilizationAggregates.byFleet.map(([name, val], i) => (
-                          <div key={name} className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            key={name}
+                            onClick={() => filterFromWidget('fleet', name)}
+                            aria-pressed={isWidgetFilterActive('fleet', name)}
+                            title="Click to filter the report"
+                            className={`flex items-center gap-2 text-xs text-left rounded px-1 -mx-1 hover:bg-gray-100 dark:hover:bg-gray-700/50 ${isWidgetFilterActive('fleet', name) ? 'font-semibold' : ''}`}
+                          >
                             <span
                               className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
                               style={{ backgroundColor: widgetPalette[i % widgetPalette.length] }}
@@ -3027,14 +2727,14 @@ function ApplicationsPageContent() {
                             <span className="ml-auto tabular-nums text-gray-500 shrink-0 whitespace-nowrap">
                               {fmtWidgetVal(val)} ({((val / utilizationAggregates.grandTotal) * 100).toFixed(0)}%)
                             </span>
-                          </div>
+                          </button>
                         ))}
                       </div>
                     </div>
                   )}
 
                   {/* By Area (top 10) */}
-                  {utilizationAggregates.byArea.length > 0 && (
+                  {widgetVisibility.area && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         {widgetMetricLabel} by Area <span className="text-xs font-normal text-gray-500">(top 10)</span>
@@ -3044,15 +2744,22 @@ function ApplicationsPageContent() {
                         return (
                           <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
                             {utilizationAggregates.byArea.map(([name, val]) => (
-                              <React.Fragment key={name}>
-                                <div className="whitespace-nowrap text-gray-700 dark:text-gray-300" title={name}>{name}</div>
-                                <div className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
-                                  <div className="h-full bg-emerald-500" style={{ width: `${(val / max) * 100}%` }} />
-                                </div>
-                                <div className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                              <button
+                                type="button"
+                                key={name}
+                                onClick={() => filterFromWidget('area', name)}
+                                aria-pressed={isWidgetFilterActive('area', name)}
+                                title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
+                                className="col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50"
+                              >
+                                <span className={`whitespace-nowrap ${isWidgetFilterActive('area', name) ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                  <span className="block h-full bg-emerald-500" style={{ width: `${(val / max) * 100}%` }} />
+                                </span>
+                                <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
                                   {fmtWidgetVal(val)}
-                                </div>
-                              </React.Fragment>
+                                </span>
+                              </button>
                             ))}
                           </div>
                         )
@@ -3061,7 +2768,7 @@ function ApplicationsPageContent() {
                   )}
 
                   {/* By Location (top 10) */}
-                  {utilizationAggregates.byLocation.length > 0 && (
+                  {widgetVisibility.location && (
                     <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
                       <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">
                         {widgetMetricLabel} by Location <span className="text-xs font-normal text-gray-500">(top 10)</span>
@@ -3071,19 +2778,89 @@ function ApplicationsPageContent() {
                         return (
                           <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
                             {utilizationAggregates.byLocation.map(([name, val]) => (
-                              <React.Fragment key={name}>
-                                <div className="whitespace-nowrap text-gray-700 dark:text-gray-300" title={name}>{name}</div>
-                                <div className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
-                                  <div className="h-full bg-blue-500" style={{ width: `${(val / max) * 100}%` }} />
-                                </div>
-                                <div className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                              <button
+                                type="button"
+                                key={name}
+                                onClick={() => filterFromWidget('location', name)}
+                                aria-pressed={isWidgetFilterActive('location', name)}
+                                title={`${name}: ${fmtWidgetVal(val)} — click to filter the report`}
+                                className="col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50"
+                              >
+                                <span className={`whitespace-nowrap ${isWidgetFilterActive('location', name) ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                  <span className="block h-full bg-blue-500" style={{ width: `${(val / max) * 100}%` }} />
+                                </span>
+                                <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
                                   {fmtWidgetVal(val)}
-                                </div>
-                              </React.Fragment>
+                                </span>
+                              </button>
                             ))}
                           </div>
                         )
                       })()}
+                    </div>
+                  )}
+
+                  {/* By Application — the rows of the table below as bars.
+                      Clicking a bar filters the table to that application. */}
+                  {widgetVisibility.applications && (
+                    <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4 bg-gray-50/50 dark:bg-gray-900/30">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3 flex items-baseline gap-1">
+                        <span>
+                          {widgetMetric === 'hours' ? 'Active Hours' : 'Launches'} by Application
+                          {!appWidgetShowAll && appUsageRanking.length > 10 && (
+                            <span className="ml-1 text-xs font-normal text-gray-500">(top 10)</span>
+                          )}
+                        </span>
+                        {appWidgetHasSelection && (
+                          <button
+                            type="button"
+                            onClick={() => setEnabledApps(new Set(appsInReport))}
+                            className="ml-auto text-xs font-normal text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            Clear filter
+                          </button>
+                        )}
+                      </h3>
+                      {(() => {
+                        const rows = appWidgetShowAll ? appUsageRanking : appUsageRanking.slice(0, 10)
+                        const max = appUsageRanking[0][1] || 1
+                        return (
+                          <div className="grid grid-cols-[minmax(0,max-content)_1fr_auto] gap-x-2 gap-y-1.5 items-center text-xs">
+                            {rows.map(([name, val]) => {
+                              const selected = !enabledApps || enabledApps.has(name)
+                              const dim = appWidgetHasSelection && !selected
+                              return (
+                                <button
+                                  key={name}
+                                  type="button"
+                                  onClick={() => toggleAppWidgetBar(name)}
+                                  aria-pressed={appWidgetHasSelection && selected}
+                                  title={`${name}: ${fmtWidgetVal(val)} — click to filter the table`}
+                                  className={`col-span-3 grid grid-cols-subgrid items-center text-left rounded hover:bg-gray-100 dark:hover:bg-gray-700/50 ${dim ? 'opacity-40' : ''}`}
+                                >
+                                  <span className={`truncate max-w-[12rem] ${appWidgetHasSelection && selected ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-700 dark:text-gray-300'}`}>{name}</span>
+                                  <span className="bg-gray-200 dark:bg-gray-700 rounded h-3 overflow-hidden">
+                                    <span className="block h-full bg-indigo-500" style={{ width: `${(val / max) * 100}%` }} />
+                                  </span>
+                                  <span className="text-right tabular-nums whitespace-nowrap text-gray-700 dark:text-gray-300">
+                                    {widgetMetric === 'hours' ? `${val.toFixed(0)}h` : val.toLocaleString()}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )
+                      })()}
+                      {appUsageRanking.length > 10 && (
+                        <button
+                          type="button"
+                          onClick={() => setAppWidgetShowAll(v => !v)}
+                          className="mt-3 text-xs text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          {appWidgetShowAll ? 'Show top 10' : `Show all ${appUsageRanking.length.toLocaleString()}`}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3260,7 +3037,7 @@ function ApplicationsPageContent() {
                           <td className="px-4 lg:px-6 py-4">
                             {/* Show versions from versionAnalysis - use normalized name for lookup */}
                             {(() => {
-                              const normalizedAppName = normalizeAppName(app.name)
+                              const normalizedAppName = normalizeAppNameForReport(app.name)
                               const versions = versionAnalysis[normalizedAppName] || versionAnalysis[app.name]
                               if (!versions || Object.keys(versions).length === 0) {
                                 return <span className="text-xs text-gray-400">-</span>
@@ -3534,6 +3311,36 @@ function ApplicationsPageContent() {
                 </table>
               </div>
             </>
+          )}
+
+          {reportType === 'versions' && reportMode === 'has' && !loading && (
+            <div className="flex flex-wrap items-end gap-3 border-b border-gray-200 px-6 py-3 dark:border-gray-700">
+              <label className="flex flex-col gap-1 text-xs font-medium text-gray-700 dark:text-gray-300">
+                Newer than
+                <input type="text" value={newerThan} onChange={event => setNewerThan(event.target.value)}
+                  className="w-40 rounded-md border border-gray-300 bg-transparent px-2 py-1.5 text-sm dark:border-gray-600" />
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-medium text-gray-700 dark:text-gray-300">
+                Older than
+                <input type="text" value={olderThan} onChange={event => setOlderThan(event.target.value)}
+                  className="w-40 rounded-md border border-gray-300 bg-transparent px-2 py-1.5 text-sm dark:border-gray-600" />
+              </label>
+              {(olderThan || newerThan) && (
+                <button type="button" onClick={() => { setOlderThan(''); setNewerThan('') }}
+                  className="rounded-md px-2 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-900/30">
+                  Clear range
+                </button>
+              )}
+              {!!(olderThan.trim() || newerThan.trim()) && sortedApplications.length === 0 && (
+                <p className="text-sm text-gray-600 dark:text-gray-300">No installed versions match the filters.</p>
+              )}
+            </div>
+          )}
+
+          {reportType === 'versions' && reportMode === 'has' && applications.length >= VERSION_INVENTORY_LIMIT && (
+            <p className="px-6 py-2 text-sm text-gray-600 dark:text-gray-300">
+              Inventory reached the {VERSION_INVENTORY_LIMIT.toLocaleString()}-row limit. Narrow the application or device scope for a complete table.
+            </p>
           )}
 
           {/* Versions Report Table - Shown for versions report type */}
@@ -3926,8 +3733,10 @@ function ApplicationsPageContent() {
                       
                       // Sort devices based on selected column and direction
                       const sortedDevices = [...devices].sort((a, b) => {
-                        let aVal: any = a[deviceTableSortColumn]
-                        let bVal: any = b[deviceTableSortColumn]
+                        // 'application' is the column's name; the row spells it appName.
+                        const sortKey = deviceTableSortColumn === 'application' ? 'appName' : deviceTableSortColumn
+                        let aVal: any = a[sortKey]
+                        let bVal: any = b[sortKey]
                         
                         // Handle null/undefined values
                         if (aVal === null || aVal === undefined) aVal = ''
@@ -3982,7 +3791,7 @@ function ApplicationsPageContent() {
                             {device.catalog || '-'}
                           </td>
                           <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
-                            {formatRelativeTime(device.lastSeen)}
+                            {formatRelativeTime(device.lastSeen ?? '')}
                           </td>
                         </tr>
                       ))
@@ -4000,17 +3809,7 @@ function ApplicationsPageContent() {
 
 export default function ApplicationsPage() {
   return (
-    <Suspense fallback={
-      <div className="min-h-screen bg-gray-50 dark:bg-black">
-        <div className="animate-pulse">
-          <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700">
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center">
-              <div className="h-4 bg-gray-300 dark:bg-gray-600 rounded w-32"></div>
-            </div>
-          </header>
-        </div>
-      </div>
-    }>
+    <Suspense fallback={<PageFrameSkeleton />}>
       <ApplicationsPageContent />
     </Suspense>
   )

@@ -14,6 +14,8 @@ import { LaunchdTable } from '../tables/LaunchdTable'
 import { ExtensionsTable } from '../tables/ExtensionsTable'
 import { normalizeKeys } from '../../lib/utils/powershell-parser'
 import { DebugAccordion } from '../DebugAccordion'
+import { formatLicenseSource } from '../../lib/modules/graphs/LicenseSourceChart'
+import { cveHref } from '../../lib/security/safeUrl'
 
 // Extract build number from Windows version string (e.g., "10.0.26200" → "26200")
 function extractBuildNumber(version: string | undefined): string {
@@ -102,24 +104,38 @@ function getOSLabel(osInfo: any, isMac: boolean): string {
   return 'Windows'
 }
 
+interface OperatingSystemInfo {
+  name?: string;
+  product_name?: string;
+  version?: string;
+  displayVersion?: string;
+  display_version?: string;
+  edition?: string;
+  build?: string;
+  architecture?: string;
+  locale?: string;
+  timeZone?: string;
+  activeKeyboardLayout?: string;
+  featureUpdate?: string;
+  // Both clients send fields this list does not name; they are read by
+  // string below rather than being enumerated here.
+  [key: string]: any;
+}
+
 interface DeviceData {
   id: string;
   name: string;
   modules?: {
+    // The Mac client sends camelCase and the Windows client snake_case for the
+    // same fields, and the component reads both, so both are declared.
     system?: {
-      operatingSystem?: {
-        name?: string;
-        version?: string;
-        displayVersion?: string;
-        edition?: string;
-        build?: string;
-        architecture?: string;
-        locale?: string;
-        timeZone?: string;
-        activeKeyboardLayout?: string;
-        featureUpdate?: string;
-      };
+      operatingSystem?: OperatingSystemInfo;
+      operating_system?: OperatingSystemInfo;
+      systemDetails?: Record<string, any>;
+      system_details?: Record<string, any>;
       uptimeString?: string;
+      uptime_string?: string;
+      moduleVersion?: string;
       pendingUpdates?: Array<unknown>;
       pending_updates?: Array<unknown>;
       lastUpdateCheck?: string;
@@ -235,7 +251,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
   // Normalize OS info to support both snake_case and camelCase field access
   // Mac stores timezone, locale, keyboardLayouts in systemDetails (separate field)
   // Windows stores them directly in operating_system
-  const systemDetails = device.modules?.system?.systemDetails || device.modules?.system?.system_details || {}
+  const systemDetails: Record<string, any> = device.modules?.system?.systemDetails || device.modules?.system?.system_details || {}
   
   const osInfo = rawOsInfo ? {
     name: rawOsInfo.name || rawOsInfo.product_name,
@@ -258,7 +274,8 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
       status: rawOsInfo.activation.status,
       statusCode: rawOsInfo.activation.status_code ?? rawOsInfo.activation.statusCode,
       partialProductKey: rawOsInfo.activation.partial_product_key ?? rawOsInfo.activation.partialProductKey,
-      licenseType: rawOsInfo.activation.license_type ?? rawOsInfo.activation.licenseType
+      licenseType: rawOsInfo.activation.license_type ?? rawOsInfo.activation.licenseType,
+      licenseSource: rawOsInfo.activation.license_source ?? rawOsInfo.activation.licenseSource
     } : undefined
   } : undefined
 
@@ -441,6 +458,11 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
                         }`}>
                           {osInfo.activation.isActivated ? 'Activated' : 'Not Activated'}
                         </span>
+                        {osInfo.activation.licenseSource && osInfo.activation.licenseSource !== 'Unknown' && (
+                          <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                            {formatLicenseSource(osInfo.activation.licenseSource)}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
@@ -556,7 +578,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
                     <td className="px-3 py-3 whitespace-nowrap">
                       {update.kbNumber ? (
                         <a
-                          href={`https://support.microsoft.com/help/${update.kbNumber.replace('KB', '')}`}
+                          href={`https://support.microsoft.com/help/${encodeURIComponent(update.kbNumber.replace('KB', ''))}`}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-sm font-mono text-blue-600 dark:text-blue-400 hover:underline"
@@ -592,7 +614,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
                           {update.cves.slice(0, 2).map((cve) => (
                             <a
                               key={cve}
-                              href={`https://msrc.microsoft.com/update-guide/vulnerability/${cve}`}
+                              href={cveHref(cve, undefined, 'windows')}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center whitespace-nowrap px-2 py-0.5 rounded text-xs font-mono text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-900/30 hover:underline"
@@ -895,7 +917,7 @@ export const SystemTab: React.FC<SystemTabProps> = ({ device, data: _data }) => 
       {/* Mac: Background Activity - Consolidated launchd services and scheduled tasks */}
       {isMac && (scheduledTasks.length > 0 || services.length > 0) && (
         <LaunchdTable 
-          launchdItems={[...scheduledTasks, ...services]} 
+          launchdItems={[...scheduledTasks, ...services].map(item => ({ ...item, path: item.path ?? '' }))} 
           title="Background Activity" 
           defaultScope="system"
         />

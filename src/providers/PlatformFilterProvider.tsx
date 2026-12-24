@@ -59,6 +59,19 @@ interface PlatformFilterProviderProps {
   defaultPlatform?: Platform
 }
 
+/**
+ * The `platform` URL parameter. The toggle writes `mac` / `win`; deep links
+ * from the dashboard insights API may say `macOS` / `Windows`, which are
+ * accepted and rewritten to the short form.
+ */
+export function platformFromParam(value: string | null): Platform | null {
+  const v = (value || '').trim().toLowerCase()
+  if (v === 'mac' || v === 'macos') return 'macOS'
+  if (v === 'win' || v === 'windows') return 'Windows'
+  if (v === 'all') return 'all'
+  return null
+}
+
 export function PlatformFilterProvider({ children, defaultPlatform = 'all' }: PlatformFilterProviderProps) {
   const router = useRouter()
   const pathname = usePathname()
@@ -69,9 +82,8 @@ export function PlatformFilterProvider({ children, defaultPlatform = 'all' }: Pl
   //   2) localStorage (for persistence across navigation)
   //   3) default value
   const getInitialPlatform = (): Platform => {
-    const urlPlatform = searchParams.get('platform')
-    if (urlPlatform === 'mac') return 'macOS'
-    if (urlPlatform === 'win') return 'Windows'
+    const fromUrl = platformFromParam(searchParams.get('platform'))
+    if (fromUrl) return fromUrl
     
     // Check localStorage (client-side only)
     if (typeof window !== 'undefined') {
@@ -83,74 +95,40 @@ export function PlatformFilterProvider({ children, defaultPlatform = 'all' }: Pl
   }
   
   const [platformFilter, setPlatformFilterState] = useState<Platform>(getInitialPlatform)
-  const [isInitialized, setIsInitialized] = useState(false)
 
-  // Initialize from localStorage on mount (handles SSR)
+  // The URL is authoritative when it names a platform. When navigation drops
+  // the parameter, restore the persisted selection. Keeping both decisions in
+  // one effect prevents URL-to-state and state-to-URL effects from reversing
+  // one another while a router.replace is still in flight.
   useEffect(() => {
-    if (!isInitialized) {
-      const urlPlatform = searchParams.get('platform')
-      if (urlPlatform === 'mac') {
-        setPlatformFilterState('macOS')
-      } else if (urlPlatform === 'win') {
-        setPlatformFilterState('Windows')
-      } else {
-        // No URL param, check localStorage
-        const stored = localStorage.getItem(STORAGE_KEY)
-        if (stored === 'macOS' || stored === 'Windows') {
-          setPlatformFilterState(stored)
-        }
-      }
-      setIsInitialized(true)
-    }
-  }, [isInitialized, searchParams])
-
-  // Sync URL parameter changes (for when user shares a link with ?platform=)
-  useEffect(() => {
-    if (!isInitialized) return
-    
     const urlPlatform = searchParams.get('platform')
-    if (urlPlatform === 'mac' && platformFilter !== 'macOS') {
-      setPlatformFilterState('macOS')
-      localStorage.setItem(STORAGE_KEY, 'macOS')
-    } else if (urlPlatform === 'win' && platformFilter !== 'Windows') {
-      setPlatformFilterState('Windows')
-      localStorage.setItem(STORAGE_KEY, 'Windows')
+    const nextPlatform = platformFromParam(urlPlatform)
+    if (nextPlatform) {
+      setPlatformFilterState(nextPlatform)
+      localStorage.setItem(STORAGE_KEY, nextPlatform)
+      const short = nextPlatform === 'all' ? 'all' : nextPlatform === 'macOS' ? 'mac' : 'win'
+      if (urlPlatform !== short) {
+        const params = new URLSearchParams(searchParams.toString())
+        params.set('platform', short)
+        router.replace(`${pathname}?${params.toString()}`)
+      }
+      return
     }
-    // Note: We don't reset to 'all' when URL param is missing - that's the global persistence feature
-  }, [searchParams, isInitialized])
 
-  // Keep URL in sync with platform filter on every navigation
-  // When user clicks a Link that doesn't include ?platform=, this effect
-  // re-adds the parameter so it always appears in the address bar
-  useEffect(() => {
-    if (!isInitialized) return
-    // Skip individual device pages - platform toggle is hidden there
-    if (pathname.match(/^\/device\/[^/]+$/)) return
-    // Skip settings
-    if (pathname === '/settings') return
+    const stored = localStorage.getItem(STORAGE_KEY)
+    const storedPlatform = stored === 'macOS' || stored === 'Windows' ? stored : defaultPlatform
+    setPlatformFilterState(storedPlatform)
 
-    const currentUrlPlatform = searchParams.get('platform')
-    
-    if (platformFilter === 'macOS' && currentUrlPlatform !== 'mac') {
-      const params = new URLSearchParams(searchParams.toString())
-      params.set('platform', 'mac')
-      router.replace(`${pathname}?${params.toString()}`)
-    } else if (platformFilter === 'Windows' && currentUrlPlatform !== 'win') {
-      const params = new URLSearchParams(searchParams.toString())
-      params.set('platform', 'win')
-      router.replace(`${pathname}?${params.toString()}`)
-    } else if (platformFilter === 'all' && currentUrlPlatform) {
-      // Remove stale platform param when filter is set to 'all'
-      const params = new URLSearchParams(searchParams.toString())
-      params.delete('platform')
-      const newUrl = params.toString() ? `${pathname}?${params.toString()}` : pathname
-      router.replace(newUrl)
-    }
-  }, [pathname, platformFilter, isInitialized, searchParams, router])
+    // The toggle is hidden on these pages, so leave their URLs untouched.
+    if (pathname.match(/^\/device\/[^/]+$/) || pathname === '/settings') return
+    if (storedPlatform === 'all') return
+
+    const params = new URLSearchParams(searchParams.toString())
+    params.set('platform', storedPlatform === 'macOS' ? 'mac' : 'win')
+    router.replace(`${pathname}?${params.toString()}`)
+  }, [defaultPlatform, pathname, router, searchParams])
 
   const setPlatformFilter = useCallback((platform: Platform) => {
-    setPlatformFilterState(platform)
-    
     // Persist to localStorage for global persistence across navigation
     if (platform === 'all') {
       localStorage.removeItem(STORAGE_KEY)

@@ -2,10 +2,13 @@
 
 export const dynamic = 'force-dynamic'
 
+import { ExportCsvButton } from "@/src/components/ui/ExportCsvButton"
 import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
 import { formatRelativeTime } from "@/src/lib/time"
+import { safeInternalPath } from "@/src/lib/security/safeUrl"
+import { csvCell } from "@/src/lib/csv"
 
 interface DarkDevice {
   serialNumber: string
@@ -30,6 +33,9 @@ interface CollectionHealth {
     stale: number
     dark: number
     never: number
+    // Devices an asset inventory reports as stored, counted outside the
+    // buckets and the total: a shelf device has no usage to collect.
+    storage?: number
     freshDays: number
     staleDays: number
   }
@@ -43,7 +49,8 @@ type SortDir = 'asc' | 'desc'
 export default function CoveragePage() {
   const searchParams = useSearchParams()
   const fromParam = searchParams.get('from')
-  const backHref = fromParam || '/applications?type=usage'
+  // `from=` comes from the URL: only a same-site path is followed
+  const backHref = safeInternalPath(fromParam, '/applications?type=usage')
 
   const [data, setData] = useState<CollectionHealth | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -105,10 +112,7 @@ export default function CoveragePage() {
   const exportCsv = () => {
     if (!data) return
     const header = ['Status','Serial','Device','Platform','OS','Usage','Catalog','Location','LastSeen','LastUsage','DaysSinceUsage','TotalHoursEver']
-    const escape = (v: unknown) => {
-      const s = v == null ? '' : String(v)
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-    }
+    const escape = csvCell
     const lines = [header.join(',')]
     rows.forEach(r => lines.push([
       r.bucket, r.serialNumber, r.deviceName, r.platform, r.osName,
@@ -135,7 +139,7 @@ export default function CoveragePage() {
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-gray-50 dark:bg-black">
-      <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <div className="page-container px-4 sm:px-6 lg:px-8 py-6">
 
         {/* Back link */}
         <div className="mb-4">
@@ -157,23 +161,19 @@ export default function CoveragePage() {
               </p>
             </div>
             {data && (
-              <button
-                onClick={exportCsv}
-                className="px-3 py-1.5 text-sm bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 rounded-lg text-gray-900 dark:text-white font-medium"
-              >
-                Export CSV
-              </button>
+              <ExportCsvButton onClick={exportCsv} />
             )}
           </div>
 
           {/* Summary stats */}
           {data && (
-            <div className="mt-5 grid grid-cols-2 md:grid-cols-5 gap-3">
+            <div className="mt-5 grid grid-cols-2 md:grid-cols-6 gap-3">
               <SummaryStat label="Total devices" value={data.summary.totalDevices} tone="neutral" />
               <SummaryStat label={`Healthy (last ${data.summary.freshDays}d)`} value={data.summary.healthy} tone="ok" />
               <SummaryStat label={`Stale (${data.summary.freshDays}–${data.summary.staleDays}d)`} value={data.summary.stale} tone="warn" />
               <SummaryStat label={`Dark (>${data.summary.staleDays}d)`} value={data.summary.dark} tone="alert" />
               <SummaryStat label="Never collected" value={data.summary.never} tone="critical" />
+              <SummaryStat label="In storage (not counted)" value={data.summary.storage ?? 0} tone="neutral" />
             </div>
           )}
 
