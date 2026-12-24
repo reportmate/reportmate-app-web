@@ -5,6 +5,7 @@
 
 import React, { useState, useMemo } from 'react'
 import { ChevronDownIcon, ChevronRightIcon, FolderIcon, ServerIcon } from '@heroicons/react/24/outline'
+import { countIncomplete, formatDirectorySize, measurementNote } from './measurement'
 
 interface StorageDirectory {
   name: string
@@ -20,6 +21,7 @@ interface StorageDirectory {
   subdirectories: StorageDirectory[]
   percentageOfDrive: number
   subdirectoryCount: number
+  measurementStatus?: string | null
 }
 
 interface StorageDevice {
@@ -245,10 +247,10 @@ const DirectoryTreeItem: React.FC<{
           <div className="flex items-center gap-4 flex-shrink-0">
             <div className="text-right">
               <div className="font-semibold text-gray-900 dark:text-white">
-                {formatBytes(directory.size)}
+                {formatDirectorySize(directory, formatBytes)}
               </div>
               <div className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                {formatPercentage(directory.percentageOfDrive)} of drive
+                {measurementNote(directory) ?? `${formatPercentage(directory.percentageOfDrive)} of drive`}
               </div>
             </div>
           </div>
@@ -334,6 +336,7 @@ export const StorageVisualization: React.FC<StorageVisualizationProps> = ({ stor
   const usedPercentage = Math.round((totalUsedSpace / selectedDevice.capacity) * 100)
   const directoryTotal = sortedDirectories.reduce((total, directory) => total + directory.size, 0)
   const unattributedSpace = Math.max(0, totalUsedSpace - directoryTotal)
+  const incompleteCount = countIncomplete(sortedDirectories)
 
   return (
     <div className="bg-white dark:bg-gray-800 rounded-xl p-6 border border-gray-200 dark:border-gray-700">
@@ -472,7 +475,8 @@ export const StorageVisualization: React.FC<StorageVisualizationProps> = ({ stor
           </div>
           
         <p className="text-sm text-gray-600 dark:text-gray-400 mb-3">
-          Listed directories: {formatBytes(directoryTotal)} of {formatBytes(totalUsedSpace)} used.
+          Listed directories: {incompleteCount > 0 && 'at least '}{formatBytes(directoryTotal)} of {formatBytes(totalUsedSpace)} used.
+          {incompleteCount > 0 && <> {incompleteCount} root {incompleteCount === 1 ? 'directory was' : 'directories were'} not measured in full.</>}
           {unattributedSpace > 0 && <> {formatBytes(unattributedSpace)} of used space is not accounted for by this directory scan.</>}
           {' '}Directory sizes can be older than the drive totals and can omit files or protected storage.
           {selectedDevice.lastAnalyzed && <> Last directory scan: {new Date(selectedDevice.lastAnalyzed).toLocaleString()}.</>}
