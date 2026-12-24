@@ -1,6 +1,7 @@
 import NextAuth from "next-auth"
 import AzureADProvider from "next-auth/providers/azure-ad"
 import type { NextAuthOptions } from "next-auth"
+import { activeRoles, rolesFromIdToken } from "../../../../lib/auth-roles"
 
 // Build authOptions at module level but defer provider creation
 const authOptions: NextAuthOptions = {
@@ -9,6 +10,8 @@ const authOptions: NextAuthOptions = {
       clientId: process.env.AZURE_AD_CLIENT_ID!,
       clientSecret: process.env.AZURE_AD_CLIENT_SECRET!,
       tenantId: process.env.AZURE_AD_TENANT_ID!,
+      // Claims come from the verified ID token, never the userinfo endpoint.
+      idToken: true,
       authorization: {
         params: {
           scope: "openid profile email"
@@ -34,12 +37,31 @@ const authOptions: NextAuthOptions = {
   },
   useSecureCookies: true,
   callbacks: {
-    // Carry the kiosk role from the JWT into the session so client code can
-    // hide controls a viewer cannot use.
-    async jwt({ token }) {
+    // `account` and `profile` are present only at sign-in, where `profile` is
+    // the claims of the verified ID token.
+    async jwt({ token, account, profile }) {
+      if (account) {
+        token.provider = account.provider
+        token.tenantId = profile?.tid
+        token.roles = account.provider === "azure-ad"
+          ? rolesFromIdToken(profile, {
+              tenantId: process.env.AZURE_AD_TENANT_ID,
+              clientId: process.env.AZURE_AD_CLIENT_ID,
+            })
+          : []
+        token.rolesAt = Math.floor(Date.now() / 1000)
+      }
       return token
     },
     async session({ session, token }) {
+      if (session.user) {
+        session.user.id = token.sub ?? ""
+        session.user.provider = token.provider ?? ""
+        session.user.tenantId = token.tenantId
+        session.user.roles = activeRoles(token)
+      }
+      // Carry the kiosk role from the JWT into the session so client code can
+      // hide controls a viewer cannot use.
       const role = (token as { role?: string }).role
       if (role) (session as { role?: string }).role = role
       return session
