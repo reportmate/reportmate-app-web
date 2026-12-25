@@ -266,7 +266,7 @@ export const InstallsTab: React.FC<InstallsTabProps> = ({ device, data, initialF
         version: cimianData.version || cimianData.config?.version || '25.8.26.2231',
         duration: duration,
         softwareRepoURL: cimianData.config?.SoftwareRepoURL || '',
-        manifest: cimianData.config?.ClientIdentifier || 'Assigned/Staff/IT/B1115/RodChristiansen',
+        manifest: cimianData.config?.ClientIdentifier || 'Assigned/Staff/IT/Example/Desktop',
         runType: 'Manual'
       }
     }
