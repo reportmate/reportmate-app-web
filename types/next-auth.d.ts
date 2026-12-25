@@ -22,6 +22,7 @@ declare module "next-auth" {
   interface Profile {
     email_verified?: boolean
     tid?: string
+    aud?: string
     roles?: string[]
     preferred_username?: string
   }
@@ -31,6 +32,7 @@ declare module "next-auth/jwt" {
   interface JWT extends DefaultJWT {
     provider?: string
     roles?: string[]
+    rolesAt?: number
     tenantId?: string
     accessToken?: string
     refreshToken?: string
