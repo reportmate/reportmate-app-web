@@ -1,10 +1,10 @@
 # ReportMate Web Dashboard
 
-A Next.js dashboard for the ReportMate fleet, part of the ReportMate ecosystem. It reads device, module and event data from the [ReportMate API](https://github.com/reportmate/reportmate-api), a FastAPI service backed by PostgreSQL, and receives live events through Azure Web PubSub.
+A Next.js dashboard for the ReportMate fleet, part of the ReportMate ecosystem. It reads device, module and event data from the [ReportMate API](https://github.com/reportmate/reportmate-api), a FastAPI service backed by PostgreSQL.
 
 ## Features
 
-- **Real-time Event Streaming** via Azure Web PubSub with automatic reconnection
+- **Live event feed** that polls, and refreshes as soon as data arrives when the API's change stream is on
 - **Professional Dashboard UI** inspired by MunkiReport's event module
 - **Status-based Event Display** with color-coded indicators and icons
 - **Smart Payload Formatting** that adapts to different data types
@@ -41,7 +41,6 @@ Configure your environment variables in `.env.local`:
 ```env
 API_BASE_URL=https://your-reportmate-api.example.com
 API_INTERNAL_SECRET=<shared-secret-also-set-on-the-api>
-NEXT_PUBLIC_ENABLE_SIGNALR=true
 ```
 
 ### 3. Development
@@ -174,7 +173,7 @@ Tagged releases are published to the GitHub Container Registry by [the publish w
 - **Framework**: Next.js 15 with App Router
 - **Styling**: Tailwind CSS
 - **Backend**: route handlers under [app/api](app/api) proxy each request to the FastAPI service named by `API_BASE_URL`
-- **Real-time**: Azure Web PubSub, using a token minted by the API's negotiate endpoint
+- **Live updates**: polling, plus server-sent events from the API (`/api/v1/events/stream`, proxied) when the API sets `EVENT_STREAM_ENABLED=true`. A proxy in front of the dashboard must not buffer `text/event-stream`
 - **Authentication**: NextAuth with Entra ID, Google and credentials providers
 - **Type Safety**: TypeScript
 - **Package Manager**: pnpm
@@ -187,10 +186,11 @@ Tagged releases are published to the GitHub Container Registry by [the publish w
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `API_BASE_URL` | ReportMate API (FastAPI) base URL | Yes |
-| `API_INTERNAL_SECRET` | Shared secret sent to the API as `X-Internal-Secret` | Yes, in production |
+| `API_INTERNAL_SECRET` | Shared secret sent to the API as `X-Internal-Secret` | Yes, in production, unless the two below replace it |
+| `REPORTMATE_API_KEY` | API key with the `read` scope, used for reads in place of the internal secret | No |
+| `AZURE_AD_API_SCOPE` | API scope to sign in for; admin and settings writes are then sent as the signed-in person | No |
 | `NEXTAUTH_SECRET` | NextAuth session secret | Yes |
 | `NEXTAUTH_URL` | Public URL of the dashboard | Yes, in production |
-| `NEXT_PUBLIC_ENABLE_SIGNALR` | Enable live events through Web PubSub | No (off unless `true`) |
 | `DEMO_MODE` | Bypass sign-in and run read-only | No |
 
 [.env.example](.env.example) lists the authentication provider settings.

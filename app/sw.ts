@@ -45,6 +45,14 @@ const serwist = new Serwist({
   },
 })
 
+// The change stream is left to the browser: registered ahead of Serwist, this
+// keeps the worker from holding a connection that never ends.
+self.addEventListener("fetch", (event) => {
+  if (new URL(event.request.url).pathname === "/api/v1/events/stream") {
+    event.stopImmediatePropagation()
+  }
+})
+
 serwist.addEventListeners()
 
 // One-time flush of any Serwist runtime image cache that may hold a poisoned

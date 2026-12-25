@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 import { getToken } from 'next-auth/jwt'
 import { isDemoMode } from './src/lib/demo-mode'
+import { getInternalApiHeaders } from './lib/api-auth'
 import { viewerMayRead, matchKioskToken, issueKioskSession, endKioskSession, kioskCookieName, KIOSK_ROLE } from './src/lib/kiosk/tokens'
 
 // Define routes that should not trigger auto-redirect
@@ -81,21 +82,7 @@ async function resolveDeviceInMiddleware(identifier: string, _request: NextReque
       return null
     }
     
-    // Build authentication headers
-    const headers: Record<string, string> = {
-      'Cache-Control': 'no-cache',
-      'Pragma': 'no-cache',
-      'User-Agent': 'ReportMate-Middleware/1.0'
-    }
-    
-    // Priority 1: Internal secret for container-to-container authentication (production)
-    if (process.env.API_INTERNAL_SECRET) {
-      headers['X-Internal-Secret'] = process.env.API_INTERNAL_SECRET
-    }
-    // Priority 2: Passphrase authentication (local development fallback)
-    else if (process.env.REPORTMATE_PASSPHRASE) {
-      headers['X-API-PASSPHRASE'] = process.env.REPORTMATE_PASSPHRASE
-    }
+    const headers = { ...getInternalApiHeaders(), 'User-Agent': 'ReportMate-Middleware/1.0' }
     
     // Fetch devices directly from the Azure Function API (not the Next.js API)
     const response = await fetch(`${apiBaseUrl}/api/v1/devices`, {

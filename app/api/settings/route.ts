@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { getInternalApiHeaders } from "@/lib/api-auth"
+import { getUserApiHeaders } from "@/lib/api-token"
 import { requireAdmin } from "@/lib/auth-roles"
 import { isDemoMode } from "@/src/lib/demo-mode"
 
@@ -40,7 +41,7 @@ export async function PUT(request: Request) {
       )
     }
 
-    // Admin role gating (the FastAPI tier has no per-user identity).
+    // Admin role gating. The API checks it again when sent the person's token.
     const guard = await requireAdmin(request)
     if (guard instanceof NextResponse) return guard
 
@@ -51,9 +52,8 @@ export async function PUT(request: Request) {
 
     const body = await request.json()
 
-    const headers = getInternalApiHeaders()
-    const actor = guard.user?.email
-    if (actor) headers["X-Updated-By"] = actor
+    const headers = await getUserApiHeaders(request)
+    if (headers instanceof NextResponse) return headers
 
     const response = await fetch(`${apiBaseUrl}/api/v1/settings`, {
       method: "PUT",

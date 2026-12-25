@@ -10,31 +10,10 @@ import { Search, X } from 'lucide-react'
 import { cachedAt, findNearestCached, peekCached, rememberCached, trackedFetch } from "../../../src/lib/data-cache"
 import { RefreshErrorBanner } from "../../../src/components/ui/RefreshErrorBanner"
 import { SkeletonTimeout } from "@/src/components/ui/SkeletonTimeout"
+import type { ApiSchemas } from "@/src/lib/api/types"
 
-interface IngestFailure {
-  id: number
-  ts: string | null
-  failureType: string
-  reason: string
-  detail: string | null
-  statusCode: number | null
-  outcome: 'rejected' | 'retried' | 'accepted'
-  endpoint: string | null
-  clientIp: string | null
-  userAgent: string | null
-  serialNumber: string | null
-  deviceUuid: string | null
-  deviceName: string | null
-  platform: string | null
-  clientVersion: string | null
-}
-
-interface ReasonSummary {
-  reason: string
-  count: number
-  devices: number
-  lastSeen: string | null
-}
+type IngestFailure = ApiSchemas['IngestFailure']
+type ReasonSummary = ApiSchemas['IngestFailureReason']
 
 const REASON_LABELS: Record<string, string> = {
   invalid_passphrase: 'Wrong passphrase',
@@ -155,14 +134,9 @@ function nearestFailures(hours: number, outcome: Outcome, reason: string | null)
   return findNearestCached<FailuresPayload>('/api/events/failures?')?.data
 }
 
-interface FailuresPayload {
-  failures: IngestFailure[]
-  summary: ReasonSummary[]
-  total: number
-  counts: { rejected: number; retried: number; accepted: number }
-}
+type FailuresPayload = Pick<ApiSchemas['IngestFailuresResponse'], 'failures' | 'summary' | 'total' | 'counts'>
 
-function parseFailuresPayload(data: any): FailuresPayload {
+function parseFailuresPayload(data: Partial<FailuresPayload>): FailuresPayload {
   return {
     failures: Array.isArray(data.failures) ? data.failures : [],
     summary: Array.isArray(data.summary) ? data.summary : [],
