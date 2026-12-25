@@ -5,6 +5,8 @@
  * and are the contract the web app (and future native Swift/C# apps) read from.
  */
 
+import type { ApiSchemas } from "@/src/lib/api/types"
+
 export type Severity = "ok" | "warning" | "danger" | "neutral" | "unknown"
 
 /** Canonical inventory fields ReportMate understands. Fixed enum so rules and
@@ -114,14 +116,9 @@ export interface SettingsDocument {
 }
 
 /** Shape returned by GET /api/settings (proxy → FastAPI). */
-export interface SettingsResponse {
-  exists: boolean
+export type SettingsResponse = Omit<ApiSchemas["SettingsResponse"], "value"> & {
+  /** The API stores the document as free-form JSON; its shape is this app's. */
   value: SettingsDocument | null
-  schemaVersion: number
-  updatedAt?: string
-  updatedBy?: string | null
-  /** The Installs setting and its result. Absent from an API that predates it. */
-  installs?: { setting: ShowInstalls; hasData: boolean | null; show: boolean }
 }
 
 /** One row from the inventory discovery endpoint. */

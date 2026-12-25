@@ -1,40 +1,23 @@
 import { NextResponse } from 'next/server';
 import { getInternalApiHeaders } from '@/lib/api-auth'
+import type { ApiSchemas } from '@/src/lib/api/types'
 
 // Cache for API responses (30 second cache)
 let eventsCache: NormalizedEvent[] = []
 let eventsCacheTimestamp: number = 0
 const EVENTS_CACHE_DURATION = 30 * 1000 // 30 seconds
 
-interface RawEvent {
-  id: string
-  // Container Apps API fields (new)
-  deviceId?: string
-  serialNumber?: string
-  deviceName?: string
-  assetTag?: string
-  eventType?: string
-  timestamp?: string
+// The API's event, plus names only older backends sent.
+type RawEvent = Partial<ApiSchemas['FleetEvent']> & {
+  id: ApiSchemas['FleetEvent']['id']
   details?: Record<string, unknown>
-  message?: string
-  platform?: string
-  // Legacy Azure Functions fields (for compatibility)
-  device?: string
   device_id?: string
-  kind?: string
-  ts?: string
   payload?: Record<string, unknown>
 }
 
-interface NormalizedEvent {
-  id: string
-  device: string
-  deviceName?: string  // Enhanced with actual device name
-  assetTag?: string
-  platform?: string
+type NormalizedEvent = Pick<ApiSchemas['FleetEvent'], 'id' | 'device' | 'deviceName' | 'assetTag' | 'platform' | 'message'> & {
   kind: string
   ts: string
-  message?: string  // User-friendly message from the database
   payload: Record<string, unknown>
 }
 
@@ -166,7 +149,7 @@ export async function GET(request: Request) {
       clearTimeout(timeoutId);
 
       if (response.ok) {
-        const data = await response.json();
+        const data: ApiSchemas['EventsResponse'] = await response.json();
                         
         // Filter events to only include valid categories and normalize field names
         // Handle both response formats: {success: true, events: []} or {events: [], total: N}
