@@ -2325,6 +2325,10 @@ export interface components {
             registrationDate?: string | null;
             /** Status */
             status?: string | null;
+            /** Archived */
+            archived?: boolean | null;
+            /** Archivedat */
+            archivedAt?: string | null;
             /** Assettag */
             assetTag?: string | null;
             /** Platform */
@@ -2361,6 +2365,7 @@ export interface components {
         DeviceModules: {
             system?: components["schemas"]["SystemModule"] | null;
             inventory?: components["schemas"]["InventorySummary"] | null;
+            network?: components["schemas"]["NetworkSummary"] | null;
         };
         /**
          * DeviceOS
@@ -2622,6 +2627,14 @@ export interface components {
             owner?: string | null;
             /** Fleet */
             fleet?: string | null;
+        };
+        /**
+         * NetworkSummary
+         * @description Trimmed network data returned in bulk responses.
+         */
+        NetworkSummary: {
+            /** Hostname */
+            hostname?: string | null;
         };
         /** OidcConfig */
         OidcConfig: {
