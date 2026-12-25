@@ -193,13 +193,10 @@ test.describe('FastAPI Unauthenticated Rejects', () => {
   })
 })
 
-test.describe('FastAPI Negotiate Endpoint', () => {
+test.describe('FastAPI Change Stream', () => {
 
-  test('GET /api/v1/negotiate - exists and refuses anonymous callers', async ({ request }) => {
-    const res = await request.get(`${API_BASE}/api/v1/negotiate`)
-    // The endpoint mints a live-stream access token, so an unauthenticated
-    // caller must be rejected rather than served. A 404 here means the route
-    // moved and the dashboard proxy is pointing at nothing.
+  test('GET /api/v1/events/stream - refuses anonymous callers', async ({ request }) => {
+    const res = await request.get(`${API_BASE}/api/v1/events/stream`)
     expect([401, 403]).toContain(res.status())
   })
 })

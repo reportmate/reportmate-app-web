@@ -12,6 +12,7 @@ interface RawEvent {
   deviceId?: string
   serialNumber?: string
   deviceName?: string
+  assetTag?: string
   eventType?: string
   timestamp?: string
   details?: Record<string, unknown>
@@ -29,6 +30,7 @@ interface NormalizedEvent {
   id: string
   device: string
   deviceName?: string  // Enhanced with actual device name
+  assetTag?: string
   platform?: string
   kind: string
   ts: string
@@ -103,9 +105,12 @@ export async function GET(request: Request) {
 
     // For pagination with date filters, we need fresh data each time
     // Only use cache for unfiltered, first-page requests (dashboard)
+    // A fetch made because the change stream said there is something new must
+    // not be answered from the copy taken before it.
+    const live = searchParams.get('live') === '1'
     const shouldCache = validLimit <= 1000 && validOffset === 0 && !validStartDate && !validEndDate && !validType
     
-    if (shouldCache) {
+    if (shouldCache && !live) {
       // Check cache first - but only for dashboard requests
       const now = Date.now()
       if (eventsCache.length > 0 && 
@@ -178,6 +183,7 @@ export async function GET(request: Request) {
               id: event.id,
               device: deviceSerial,  // Keep original serial for compatibility
               deviceName: deviceName,  // Device name from FastAPI (no additional lookup needed!)
+              assetTag: event.assetTag,
               platform: event.platform,
               kind: event.eventType || event.kind || 'unknown',
               ts: event.timestamp || event.ts || new Date().toISOString(),

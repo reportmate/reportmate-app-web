@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState, useCallback, useRef } from "react"
+import { useChangeStream } from "../../src/hooks/useChangeStream"
 
 export interface FleetEvent {
   id: string
@@ -11,19 +12,6 @@ export interface FleetEvent {
   payload: Record<string, unknown>
 }
 
-// WebPubSub message types for JSON subprotocol
-interface WebPubSubMessage {
-  type: "message" | "system" | "ack"
-  from?: string
-  group?: string
-  data?: unknown
-  dataType?: string
-  event?: string
-  connectionId?: string
-  userId?: string
-  message?: string
-}
-
 export function useLiveEvents() {
   const [events, setEvents] = useState<FleetEvent[]>([])
   const [connectionStatus, setConnectionStatus] = useState<string>("connecting")
@@ -31,10 +19,7 @@ export function useLiveEvents() {
   const [mounted, setMounted] = useState(false)
   const [loadingProgress, setLoadingProgress] = useState({ current: 0, total: 0 })
   const [loadingMessage, setLoadingMessage] = useState<string>('')
-  
-  const wsRef = useRef<WebSocket | null>(null)
-  const reconnectAttemptsRef = useRef(0)
-  const maxReconnectAttempts = 5
+  const fetchRef = useRef<(query: string) => Promise<void>>(async () => {})
 
   // Ensure we're mounted before showing time-dependent data
   useEffect(() => {
@@ -169,30 +154,21 @@ export function useLiveEvents() {
     }
   }, [sanitizePayloadForDisplay])
 
-  // Main effect to start connection and polling
+  // Initial load, then poll
   useEffect(() => {
-    let pollingInterval: NodeJS.Timeout | null = null
-    let progressInterval: NodeJS.Timeout | null = null
-    let reconnectTimeout: NodeJS.Timeout | null = null
     let isActive = true // Track if component is still active
     
     // Function to fetch events from local API
-    async function fetchLocalEvents() {
+    async function fetchLocalEvents(query = 'limit=1000') {
       try {
-        const response = await fetch('/api/events?limit=1000')
+        const response = await fetch(`/api/events?${query}`)
         if (response.ok) {
           const data = await response.json()
-          if (data.success && data.events) {
+          if (isActive && data.success && data.events) {
             setEvents(prev => {
               // If no events exist, load all events initially
               if (prev.length === 0) {
                 setLastUpdateTime(new Date())
-                
-                // Clear progress interval and set to 100%
-                if (progressInterval) {
-                  clearInterval(progressInterval)
-                  progressInterval = null
-                }
                 const eventCount = data.events.length
                 setLoadingProgress({ current: eventCount, total: eventCount })
                 setLoadingMessage('Events loaded')
@@ -218,199 +194,28 @@ export function useLiveEvents() {
       }
     }
     
-    function startPolling() {
-      if (pollingInterval || !isActive) return // Already polling or component unmounted
-      
-      setConnectionStatus("polling")
-      
-      // Fetch events immediately
-      fetchLocalEvents()
-      
-      // Poll every 60 seconds to reduce browser workload
-      pollingInterval = setInterval(() => {
-        if (isActive) {
-          fetchLocalEvents()
-        }
-      }, 60000)
-    }
-    
-    async function connectWebSocket() {
-      if (!isActive) return
-      
-      try {
-        setConnectionStatus("connecting")
-        
-        // Start progress simulation
-        const estimatedTotal = 50
-        let progress = 0
-        progressInterval = setInterval(() => {
-          if (progress < Math.floor(estimatedTotal * 0.85)) {
-            progress += 3
-            setLoadingMessage('Connecting to event stream...')
-          } else if (progress < Math.floor(estimatedTotal * 0.95)) {
-            progress += 1
-            setLoadingMessage('Negotiating connection...')
-          } else if (progress < Math.floor(estimatedTotal * 0.995)) {
-            progress += 0.5
-            setLoadingMessage('Loading events...')
-          }
-          setLoadingProgress({ current: Math.floor(progress), total: estimatedTotal })
-        }, 200)
-        
-        // Check if WebPubSub is enabled
-        const isEnabled = process.env.NEXT_PUBLIC_ENABLE_SIGNALR === "true"
+    fetchRef.current = fetchLocalEvents
+    setConnectionStatus("polling")
+    fetchLocalEvents()
 
-        if (!isEnabled) {
-          if (isActive) {
-            if (progressInterval) {
-              clearInterval(progressInterval)
-              progressInterval = null
-            }
-            startPolling()
-          }
-          return
-        }
-        
-        // Get negotiate token via the session-gated BFF proxy (same-origin,
-        // carries the auth cookie; the proxy adds the internal secret upstream)
-        const negotiateResponse = await Promise.race([
-          fetch('/api/v1/negotiate?device=dashboard'),
-          new Promise((_, reject) => 
-            setTimeout(() => reject(new Error('Negotiate timeout')), 10000)
-          )
-        ]) as Response
-        
-        if (!negotiateResponse.ok) {
-          throw new Error(`Negotiate failed: ${negotiateResponse.status}`)
-        }
-        
-        const negotiateData = await negotiateResponse.json()
-        
-        // Check if negotiate returned an error
-        if (negotiateData.error || !negotiateData.url) {
-          console.warn('WebPubSub negotiate returned error:', negotiateData.error || 'No URL')
-          throw new Error(negotiateData.error || 'WebPubSub not available')
-        }
-        
-        if (!isActive) return
-        
-        // Connect using native WebSocket with Azure Web PubSub JSON subprotocol
-        const ws = new WebSocket(negotiateData.url, 'json.webpubsub.azure.v1')
-        wsRef.current = ws
-        
-        ws.onopen = () => {
-          if (!isActive) {
-            ws.close()
-            return
-          }
-          setConnectionStatus("connected")
-          reconnectAttemptsRef.current = 0
-          setLastUpdateTime(new Date())
-          
-          // Clear progress interval
-          if (progressInterval) {
-            clearInterval(progressInterval)
-            progressInterval = null
-          }
-          
-          // Fetch initial events
-          fetchLocalEvents()
-        }
-        
-        ws.onmessage = (event) => {
-          if (!isActive) return
-          try {
-            const message: WebPubSubMessage = JSON.parse(event.data)
-            
-            if (message.type === "message") {
-              const eventData = message.data as FleetEvent
-              if (eventData && eventData.id) {
-                setEvents(prev => {
-                  const existingIds = new Set(prev.map(e => e.id))
-                  if (!existingIds.has(eventData.id)) {
-                    const sanitized = sanitizeEventForDisplay(eventData)
-                    setLastUpdateTime(new Date())
-                    return [sanitized, ...prev].slice(0, 1000)
-                  }
-                  return prev
-                })
-              }
-            }
-          } catch (error) {
-            console.error("Failed to parse WebSocket message:", error)
-          }
-        }
-        
-        ws.onerror = (error) => {
-          console.error("WebSocket error:", error)
-        }
-        
-        ws.onclose = () => {
-          if (!isActive) return
-          wsRef.current = null
-          
-          // Attempt reconnection with exponential backoff
-          if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-            const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000)
-            reconnectAttemptsRef.current++
-            setConnectionStatus("reconnecting")
-            
-            reconnectTimeout = setTimeout(() => {
-              if (isActive) connectWebSocket()
-            }, delay)
-          } else {
-            startPolling()
-          }
-        }
-        
-      } catch (error) {
-        if (!isActive) return
-        console.error("WebSocket connection failed:", error)
-        
-        if (progressInterval) {
-          clearInterval(progressInterval)
-          progressInterval = null
-        }
-        
-        setConnectionStatus("error")
-        startPolling()
-      }
-    }
-
-    connectWebSocket()
+    // Poll every 60 seconds to reduce browser workload. Keeps running while the
+    // change stream is live, so a lost stream needs no handover.
+    const pollingInterval = setInterval(() => fetchLocalEvents(), 60000)
 
     return () => {
       isActive = false
-      
-      // Cleanup WebSocket connection
-      if (wsRef.current) {
-        wsRef.current.close()
-        wsRef.current = null
-      }
-      
-      // Cleanup polling interval
-      if (pollingInterval) {
-        clearInterval(pollingInterval)
-        pollingInterval = null
-      }
-      
-      // Cleanup progress interval
-      if (progressInterval) {
-        clearInterval(progressInterval)
-        progressInterval = null
-      }
-      
-      // Cleanup reconnect timeout
-      if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout)
-        reconnectTimeout = null
-      }
+      clearInterval(pollingInterval)
     }
   }, [sanitizeEventForDisplay])
 
+  const onChange = useCallback(() => {
+    fetchRef.current('limit=100&live=1')
+  }, [])
+  const streamLive = useChangeStream(onChange)
+
   return { 
     events, 
-    connectionStatus,
+    connectionStatus: streamLive ? "connected" : connectionStatus,
     lastUpdateTime,
     mounted,
     loadingProgress,
