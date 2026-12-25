@@ -81,31 +81,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/negotiate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Signalr Negotiate
-         * @description SignalR/WebPubSub negotiate endpoint.
-         *
-         *     Generates a client access token for Azure Web PubSub connection. The token
-         *     grants a live view of the fleet event stream, so callers must authenticate;
-         *     the dashboard reaches this through the BFF proxy, which supplies the
-         *     internal secret.
-         */
-        get: operations["signalr_negotiate_api_v1_negotiate_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -1324,6 +1299,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream Changes
+         * @description Server-sent events that say when new data has been stored.
+         *
+         *     Events: `hello` on connect, `change` when a device report has been
+         *     committed, and `ping` as a heartbeat. None of them carries data; fetch it
+         *     from the read endpoints. The stream ends after a few minutes and the client
+         *     is expected to reconnect. Returns 404 unless `EVENT_STREAM_ENABLED=true`.
+         */
+        get: operations["stream_changes_api_v1_events_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dashboard": {
         parameters: {
             query?: never;
@@ -1797,8 +1797,7 @@ export interface paths {
          * Put Settings
          * @description Replace the org-scoped settings document.
          *
-         *     Restricted to internal-service callers (the Next.js proxy, which enforces the
-         *     admin role). The fleet passphrase and managed identities cannot reach this.
+         *     Needs an admin. The fleet passphrase and managed identities cannot reach this.
          */
         put: operations["put_settings_api_v1_settings_put"];
         post?: never;
@@ -1819,8 +1818,7 @@ export interface paths {
          * Discover Inventory Keys
          * @description Discover the inventory keys present across the fleet, with sample values.
          *
-         *     Restricted to internal-service callers (the admin-gated proxy), since the
-         *     sample values can expose inventory data. Powers the onboarding wizard's
+         *     Needs an admin, since the sample values can expose inventory data. Powers the onboarding wizard's
          *     field-mapping step so admins can map whatever keys their Inventory.yaml emits.
          */
         get: operations["discover_inventory_keys_api_v1_settings_inventory_discover_get"];
@@ -2737,46 +2735,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-        };
-    };
-    signalr_negotiate_api_v1_negotiate_get: {
-        parameters: {
-            query?: {
-                device?: string;
-            };
-            header?: {
-                "X-API-PASSPHRASE"?: string;
-                "X-Client-Passphrase"?: string;
-                "X-Internal-Secret"?: string;
-                "X-MS-CLIENT-PRINCIPAL-ID"?: string;
-                "X-API-Key"?: string;
-                Authorization?: string;
-                "X-Forwarded-For"?: string;
-                "User-Agent"?: string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4606,6 +4564,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stream_changes_api_v1_events_stream_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-API-PASSPHRASE"?: string;
+                "X-Client-Passphrase"?: string;
+                "X-Internal-Secret"?: string;
+                "X-MS-CLIENT-PRINCIPAL-ID"?: string;
+                "X-API-Key"?: string;
+                Authorization?: string;
+                "X-Forwarded-For"?: string;
+                "User-Agent"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
                 };
             };
             /** @description Validation Error */
