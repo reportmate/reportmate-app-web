@@ -3,6 +3,8 @@
  * Avoids internal HTTP calls between API routes
  */
 
+import { getInternalApiHeaders } from './api-auth'
+
 // Cache for device names only (much smaller than full devices)
 let deviceNamesCache: Map<string, string> = new Map()
 let cacheTimestamp: number = 0
@@ -25,15 +27,7 @@ export async function getDeviceNames(_requestedSerials: string[] = []): Promise<
   
   try {
     // Fetch only basic device info from FastAPI Container
-    const headers: Record<string, string> = {
-      'Cache-Control': 'no-cache',
-      'User-Agent': 'ReportMate-DeviceNames/1.0'
-    }
-    if (process.env.API_INTERNAL_SECRET) {
-      headers['X-Internal-Secret'] = process.env.API_INTERNAL_SECRET
-    } else if (process.env.REPORTMATE_PASSPHRASE) {
-      headers['X-API-PASSPHRASE'] = process.env.REPORTMATE_PASSPHRASE
-    }
+    const headers = { ...getInternalApiHeaders(), 'User-Agent': 'ReportMate-DeviceNames/1.0' }
     const response = await fetch(`${apiBaseUrl}/api/v1/devices`, {
       cache: 'no-store',
       headers

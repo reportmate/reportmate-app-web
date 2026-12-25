@@ -187,7 +187,9 @@ Tagged releases are published to the GitHub Container Registry by [the publish w
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `API_BASE_URL` | ReportMate API (FastAPI) base URL | Yes |
-| `API_INTERNAL_SECRET` | Shared secret sent to the API as `X-Internal-Secret` | Yes, in production |
+| `API_INTERNAL_SECRET` | Shared secret sent to the API as `X-Internal-Secret` | Yes, in production, unless the two below replace it |
+| `REPORTMATE_API_KEY` | API key with the `read` scope, used for reads in place of the internal secret | No |
+| `AZURE_AD_API_SCOPE` | API scope to sign in for; admin and settings writes are then sent as the signed-in person | No |
 | `NEXTAUTH_SECRET` | NextAuth session secret | Yes |
 | `NEXTAUTH_URL` | Public URL of the dashboard | Yes, in production |
 | `NEXT_PUBLIC_ENABLE_SIGNALR` | Enable live events through Web PubSub | No (off unless `true`) |
