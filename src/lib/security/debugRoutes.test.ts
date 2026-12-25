@@ -44,7 +44,7 @@ describe('diagnostic responses', () => {
   })
 
   it('does not echo NEXTAUTH_URL to an administrator', async () => {
-    jest.mocked(getToken).mockResolvedValue({ roles: ['admin'] })
+    jest.mocked(getToken).mockResolvedValue({ roles: ['admin'], rolesAt: Math.floor(Date.now() / 1000) })
     const response = await testAuth(request())
     expect(response.status).toBe(200)
     expect(await response.text()).not.toContain('dashboard.internal.example')
