@@ -12,6 +12,7 @@ import { DELETE as clearErrors } from '../../../app/api/admin/installs/clear-err
 import { PUT as saveSettings } from '../../../app/api/settings/route'
 import { GET as discover } from '../../../app/api/settings/inventory/discover/route'
 import '../../../app/api/auth/[...nextauth]/route'
+import { getInternalApiHeaders } from '../../../lib/api-auth'
 
 jest.mock('next-auth', () => ({ __esModule: true, default: jest.fn(() => jest.fn()) }))
 
@@ -127,6 +128,22 @@ describe.each(routes)('%s', (_name, method, handler) => {
     await call(handler, method, session({ apiAccessToken: 'mine', apiExpiresAt: later() }))
     expect(sent()['X-Internal-Secret']).toBe('internal')
     expect(sent()).not.toHaveProperty('Authorization')
+  })
+})
+
+describe('the service credential', () => {
+  it('is the read key when there is one, and otherwise the secret', () => {
+    expect(getInternalApiHeaders()['X-Internal-Secret']).toBe('internal')
+    process.env.REPORTMATE_API_KEY = 'rm_read_key'
+    expect(getInternalApiHeaders()['X-API-Key']).toBe('rm_read_key')
+    expect(getInternalApiHeaders()).not.toHaveProperty('X-Internal-Secret')
+  })
+
+  it('leaves a session without a token writing with the secret, not the read key', async () => {
+    process.env.REPORTMATE_API_KEY = 'rm_read_key'
+    await call(routes[0][2], 'DELETE', session())
+    expect(sent()['X-Internal-Secret']).toBe('internal')
+    expect(sent()).not.toHaveProperty('X-API-Key')
   })
 })
 
