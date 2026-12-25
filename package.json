@@ -22,7 +22,6 @@
     "@azure/msal-browser": "^4.21.1",
     "@azure/msal-node": "^3.7.3",
     "@heroicons/react": "^2.2.0",
-    "@microsoft/signalr": "^8.0.17",
     "@serwist/next": "^9.5.11",
     "@swc/helpers": "^0.5.17",
     "@tailwindcss/forms": "^0.5.10",

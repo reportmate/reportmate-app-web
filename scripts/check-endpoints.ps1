@@ -99,7 +99,6 @@ if ($Target -eq "api" -or $Target -eq "all") {
     Write-Host "`nHealth (no auth):" -ForegroundColor Yellow
     Test-Endpoint "GET /"            "$ApiBase/"
     Test-Endpoint "GET /api/v1/health"  "$ApiBase/api/v1/health"
-    Test-Endpoint "GET /api/v1/negotiate" "$ApiBase/api/v1/negotiate" -ExpectedStatus @(200, 500)
 
     Write-Host "`nCore endpoints (auth):" -ForegroundColor Yellow
     Test-Endpoint "GET /api/v1/dashboard"  "$ApiBase/api/v1/dashboard"   -Headers $authHeaders

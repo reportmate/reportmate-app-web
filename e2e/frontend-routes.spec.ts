@@ -114,9 +114,9 @@ test.describe('No Console Errors on Key Pages', () => {
     await page.goto('/dashboard')
     await page.waitForLoadState('networkidle')
 
-    // Filter out known benign errors (e.g. SignalR connection failures)
+    // Filter out known benign errors (e.g. a dropped event stream)
     const realErrors = errors.filter(
-      (e) => !e.includes('WebSocket') && !e.includes('SignalR') && !e.includes('negotiate')
+      (e) => !e.includes('EventSource')
     )
     expect(realErrors).toEqual([])
   })
@@ -129,7 +129,7 @@ test.describe('No Console Errors on Key Pages', () => {
     await page.waitForLoadState('networkidle')
 
     const realErrors = errors.filter(
-      (e) => !e.includes('WebSocket') && !e.includes('SignalR') && !e.includes('negotiate')
+      (e) => !e.includes('EventSource')
     )
     expect(realErrors).toEqual([])
   })

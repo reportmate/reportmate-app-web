@@ -1,6 +1,7 @@
 "use client"
 
-import { useEffect, useState, useMemo, useRef } from "react"
+import { useCallback, useEffect, useState, useMemo, useRef } from "react"
+import { useChangeStream } from "../../src/hooks/useChangeStream"
 import { useShowInstalls } from "../../src/providers/SettingsProvider"
 import ErrorBoundary from "../../src/components/ErrorBoundary"
 import type { InstallStatsData } from "../../src/lib/modules/widgets/DashboardStats"
@@ -24,19 +25,6 @@ interface DashboardView {
   devices: Device[]
   events: FleetEvent[]
   installStats: InstallStatsData | null
-}
-
-// WebPubSub message types for JSON subprotocol
-interface WebPubSubMessage {
-  type: "message" | "system" | "ack"
-  from?: string
-  group?: string
-  data?: unknown
-  dataType?: string
-  event?: string
-  connectionId?: string
-  userId?: string
-  message?: string
 }
 
 // FleetEvent interface for events from /api/events
@@ -108,6 +96,16 @@ interface Device {
   inventoryState?: InventoryState
 }
 
+/** Adds the events not already listed, newest first. */
+function mergeEvents(current: FleetEvent[], incoming: FleetEvent[]): FleetEvent[] {
+  const listed = new Set(current.map(e => e.id))
+  const added = incoming.filter(e => !listed.has(e.id))
+  if (added.length === 0) return current
+  return [...added, ...current]
+    .sort((a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime())
+    .slice(0, 1000)
+}
+
 /** Columns 2 and 3 (revisions 5 and 6). Narrower layouts keep this order. */
 const COLUMN_2 = ["directoryServices", "userAccounts", "connectivityProblems", "protectionGaps", "expiringCertificates"] as const
 const COLUMN_3_BEFORE_APP_USAGE = ["updateDebt", "storage"] as const
@@ -133,9 +131,6 @@ export default function ClientDashboard() {
   const [loadingProgress] = useState({ current: 0, total: 0 })
   const [loadingMessage] = useState<string>('')
   const _fetchAbortRef = useRef(false)
-  const wsRef = useRef<WebSocket | null>(null)
-  const reconnectAttemptsRef = useRef(0)
-  const maxReconnectAttempts = 5
   const { platformFilter, isPlatformVisible } = usePlatformFilterSafe()
   const insights = useDashboardInsights(platformFilter)
   const layout = useInsightLayout()
@@ -242,15 +237,7 @@ export default function ClientDashboard() {
           }
           // Merge new events from background refresh
           if (Array.isArray(data.events) && data.events.length > 0) {
-            const freshEvents = data.events as FleetEvent[]
-            setEvents(prev => {
-              const existingIds = new Set(prev.map(e => e.id))
-              const newEvents = freshEvents.filter(e => !existingIds.has(e.id))
-              if (newEvents.length === 0) return prev
-              return [...newEvents, ...prev]
-                .sort((a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime())
-                .slice(0, 1000)
-            })
+            setEvents(prev => mergeEvents(prev, data.events as FleetEvent[]))
           }
           setLastUpdateTime(new Date())
           setConnectionStatus(prev => prev === 'error' ? 'polling' : prev)
@@ -333,8 +320,7 @@ export default function ClientDashboard() {
         
         setLastUpdateTime(new Date())
         
-        // Recover from transient error state on successful fetch
-        setConnectionStatus(prev => prev === 'error' ? 'polling' : prev)
+        setConnectionStatus('polling')
         
         // No background prefetch of /api/v1/installs/filters here: that
         // response is ~27MB raw, and pulling plus parsing it on every
@@ -368,10 +354,9 @@ export default function ClientDashboard() {
     fetchDashboardData(true)
     
     // Refresh devices + installStats + events every 30 seconds. This runs even
-    // while the WebSocket is connected: the socket carries events only, whereas
-    // this call is also the sole source of the device list and of the
-    // pre-aggregated installStats behind the Errors/Warnings tiles. Skipping it
-    // while connected froze those tiles against a live-updating event table.
+    // while the change stream is live: a notice refreshes events only, whereas
+    // this call is the sole source of the device list and of the
+    // pre-aggregated installStats behind the Errors/Warnings tiles.
     const interval = setInterval(() => {
       fetchDashboardData(false)
     }, 30000)
@@ -382,132 +367,22 @@ export default function ClientDashboard() {
     }
   }, [])
 
-  // SignalR WebSocket connection for real-time events
-  useEffect(() => {
-    let isActive = true
-    let reconnectTimeout: NodeJS.Timeout | null = null
-
-    async function connectWebSocket() {
-      if (!isActive) return
-
-      try {
-        // Opt out only by setting the flag to "false" explicitly. The previous
-        // version required NEXT_PUBLIC_ENABLE_SIGNALR === "true", which tied the
-        // live feed to a build arg on the deploy pipeline; when that arg was
-        // dropped the feature went dark with no other signal.
-        if (process.env.NEXT_PUBLIC_ENABLE_SIGNALR === "false") {
-          setConnectionStatus('polling')
-          return
-        }
-
-        setConnectionStatus('connecting')
-
-        // Negotiate through the same-origin BFF proxy, never the public FastAPI
-        // URL. Minting a live-stream token requires authentication, and only the
-        // proxy holds the internal secret — the browser calling FastAPI directly
-        // got a 401 every time, which is why this hub logged zero connections
-        // for the whole time the feature was nominally enabled.
-        const negotiateResponse = await Promise.race([
-          fetch('/api/v1/negotiate?device=dashboard', { cache: 'no-store' }),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Negotiate timeout')), 10000)
-          )
-        ]) as Response
-
-        if (!negotiateResponse.ok) {
-          throw new Error(`Negotiate failed: ${negotiateResponse.status}`)
-        }
-
-        const negotiateData = await negotiateResponse.json()
-
-        if (negotiateData.error || !negotiateData.url) {
-          throw new Error(negotiateData.error || 'WebPubSub not available')
-        }
-
-        if (!isActive) return
-
-        // Connect using native WebSocket with Azure Web PubSub JSON subprotocol
-        const ws = new WebSocket(negotiateData.url, 'json.webpubsub.azure.v1')
-        wsRef.current = ws
-
-        ws.onopen = () => {
-          if (!isActive) {
-            ws.close()
-            return
-          }
-          setConnectionStatus('connected')
-          reconnectAttemptsRef.current = 0
-          setLastUpdateTime(new Date())
-        }
-
-        ws.onmessage = (event) => {
-          if (!isActive) return
-          try {
-            const message: WebPubSubMessage = JSON.parse(event.data)
-
-            if (message.type === 'message') {
-              const eventData = message.data as FleetEvent
-              if (eventData && eventData.id) {
-                setEvents(prev => {
-                  // Avoid duplicates
-                  const exists = prev.some(e => e.id === eventData.id)
-                  if (exists) return prev
-                  // Add new event at the beginning, keep last 300
-                  return [eventData, ...prev].slice(0, 1000)
-                })
-                setLastUpdateTime(new Date())
-              }
-            }
-          } catch {
-            // Silently ignore parse errors
-          }
-        }
-
-        ws.onerror = () => {
-          // Error handled in onclose
-        }
-
-        ws.onclose = () => {
-          wsRef.current = null
-
-          if (!isActive) return
-
-          // Attempt reconnect with exponential backoff
-          if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-            const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 30000)
-            reconnectAttemptsRef.current++
-            setConnectionStatus('reconnecting')
-            reconnectTimeout = setTimeout(connectWebSocket, delay)
-          } else {
-            setConnectionStatus('polling')
-          }
-        }
-      } catch {
-        if (isActive) {
-          setConnectionStatus('polling')
-        }
-      }
-    }
-
-    // Start WebSocket connection
-    connectWebSocket()
-
-    return () => {
-      isActive = false
-
-      // Cleanup WebSocket connection
-      if (wsRef.current) {
-        wsRef.current.close()
-        wsRef.current = null
-      }
-
-      // Cleanup reconnect timeout
-      if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout)
-        reconnectTimeout = null
-      }
+  // A change notice refreshes the event feed only: it is the cheap read, and
+  // the devices and tiles follow on the 30-second poll.
+  const fetchNewEvents = useCallback(async () => {
+    try {
+      const response = await fetch('/api/events?limit=100&live=1', { cache: 'no-store' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (!Array.isArray(data.events)) return
+      setEvents(prev => mergeEvents(prev, data.events as FleetEvent[]))
+      setLastUpdateTime(new Date())
+    } catch {
+      // The next poll covers it.
     }
   }, [])
+  const streamLive = useChangeStream(fetchNewEvents)
+  const liveStatus = streamLive && connectionStatus !== 'error' ? 'connected' : connectionStatus
 
   // Update relative times every 2 minutes (reduced from 60s to decrease processing)
   useEffect(() => {
@@ -580,7 +455,7 @@ export default function ClientDashboard() {
       <ErrorBoundary fallback={<div className="p-4 bg-red-50 dark:bg-red-900 text-red-700 dark:text-red-300 rounded">Error loading events</div>}>
         <RecentEventsTable
           events={filteredEvents}
-          connectionStatus={connectionStatus}
+          connectionStatus={liveStatus}
           lastUpdateTime={lastUpdateTime}
           mounted={mounted}
           deviceNameMap={deviceNameMap}

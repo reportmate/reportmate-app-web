@@ -83,7 +83,7 @@ export function useDevice(serialNumber: string | null) {
 }
 
 /**
- * Hook for fetching events (used when WebSocket is not available)
+ * Hook for fetching events
  * Supports server-side type filtering for fast per-type queries
  */
 export function useEvents(limit: number = 1000, type?: string) {
@@ -94,7 +94,6 @@ export function useEvents(limit: number = 1000, type?: string) {
     {
       ...swrOptions,
       refreshInterval: 60000, // Fallback polling every 60s
-      isPaused: () => false,  // Can be paused when WebSocket is connected
     }
   )
 

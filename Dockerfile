@@ -37,8 +37,6 @@ ARG BUILD_TIME=""
 ARG BUILD_ID=""
 ARG API_BASE_URL=""
 ARG NEXT_PUBLIC_API_BASE_URL=""
-ARG ENABLE_SIGNALR="true"
-ARG WPS_URL=""
 # Bakes demo mode into the image. Not needed for the published image:
 # set DEMO_MODE=true on the running container instead (src/lib/demo-mode.ts).
 ARG NEXT_PUBLIC_DEMO_MODE="false"
@@ -54,8 +52,6 @@ ENV NEXT_PUBLIC_BUILD_ID=${BUILD_ID}
 ENV API_BASE_URL=${API_BASE_URL}
 # NEXT_PUBLIC_API_BASE_URL = External URL for client-side browser calls
 ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
-ENV NEXT_PUBLIC_ENABLE_SIGNALR=${ENABLE_SIGNALR}
-ENV NEXT_PUBLIC_WPS_URL=${WPS_URL}
 ENV NEXT_PUBLIC_DEMO_MODE=${NEXT_PUBLIC_DEMO_MODE}
 
 # Build the app
@@ -76,8 +72,6 @@ ARG BUILD_TIME=""
 ARG BUILD_ID=""
 ARG API_BASE_URL=""
 ARG NEXT_PUBLIC_API_BASE_URL=""
-ARG ENABLE_SIGNALR="true"
-ARG WPS_URL=""
 
 # Set runtime environment variables for version tracking
 ENV CONTAINER_IMAGE_TAG=${IMAGE_TAG}
@@ -90,8 +84,6 @@ ENV NEXT_PUBLIC_BUILD_ID=${BUILD_ID}
 ENV API_BASE_URL=${API_BASE_URL}
 # NEXT_PUBLIC_API_BASE_URL = External URL for client-side browser calls
 ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
-ENV NEXT_PUBLIC_ENABLE_SIGNALR=${ENABLE_SIGNALR}
-ENV NEXT_PUBLIC_WPS_URL=${WPS_URL}
 
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs
