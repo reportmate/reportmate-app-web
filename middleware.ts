@@ -3,7 +3,7 @@ import type { NextRequest } from 'next/server'
 import { getToken } from 'next-auth/jwt'
 import { isDemoMode } from './src/lib/demo-mode'
 import { getInternalApiHeaders } from './lib/api-auth'
-import { viewerMayRead, matchKioskToken, issueKioskSession, kioskCookieName, KIOSK_ROLE } from './src/lib/kiosk/tokens'
+import { viewerMayRead, matchKioskToken, issueKioskSession, endKioskSession, kioskCookieName, KIOSK_ROLE } from './src/lib/kiosk/tokens'
 
 // Define routes that should not trigger auto-redirect
 const publicRoutes = [
@@ -209,6 +209,18 @@ export default async function middleware(request: NextRequest) {
       // on the report pages and their APIs. Anything else is refused outright
       // rather than redirected, so a screen never lands on the sign-in page.
       if ((token as { role?: string }).role === KIOSK_ROLE) {
+        // The session outlives its token: check the pinned token is still
+        // listed, so removing it from KIOSK_TOKENS ends that screen's session.
+        const secure = process.env.NODE_ENV === 'production'
+        if (!matchKioskToken(request.cookies.get(kioskCookieName(secure))?.value)) {
+          const base = process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_SITE_URL || request.nextUrl.origin
+          const refused = pathname.startsWith('/api/')
+            ? NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+            : NextResponse.redirect(new URL('/auth/signin', base))
+          // Cleared, or the sign-in page would see a session and send it back.
+          endKioskSession(refused, secure)
+          return refused
+        }
         const readMethod = request.method === 'GET' || request.method === 'HEAD'
         if (!readMethod || !viewerMayRead(pathname)) {
           if (pathname.startsWith('/api/')) {
