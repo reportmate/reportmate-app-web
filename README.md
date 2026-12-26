@@ -232,6 +232,8 @@ This project is licensed under the GNU Affero General Public License v3.0 (AGPL-
 ## Support
 
 - [Development wiki](wiki/README.md)
+
+The [wiki](https://github.com/reportmate/reportmate-app-web/wiki) is published from the [`wiki/`](wiki) folder. Change a page there by pull request; edits made directly on the wiki are overwritten.
 - [Website](https://reportmate.app)
 - [Issues](https://github.com/reportmate/reportmate-app-web/issues)
 - [Discussions](https://github.com/reportmate/reportmate-app-web/discussions)
